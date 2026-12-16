@@ -43,15 +43,24 @@ struct SessionView: View {
                             alignment: .center
                         )
                         .frame(maxHeight: .infinity, alignment: laptopActive ? .top : .center)
-                } else if vm.controlBarVisible && vm.fbWidth == 0 {
-                    ProgressView("Waiting for the Windows display…")
-                        .tint(.white)
-                        .foregroundStyle(.white)
-                        .padding(14)
-                        .background(.black.opacity(0.8), in: RoundedRectangle(cornerRadius: 10))
-                        .frame(maxHeight: laptopActive ? size.height * 0.50 : .infinity)
-                        .frame(maxHeight: .infinity, alignment: laptopActive ? .top : .center)
-                        .allowsHitTesting(false)
+                } else if vm.controlBarVisible && vm.presentedFrames == 0 {
+                    VStack(spacing: 8) {
+                        ProgressView("Waiting for the Windows display…")
+                        if vm.firstFrameDelayed {
+                            Text("The first frame is taking longer than expected. For details, open boot_status.txt in the Windows 11 folder in Files.")
+                                .font(.footnote)
+                                .multilineTextAlignment(.center)
+                        }
+                    }
+                    .tint(.white)
+                    .foregroundStyle(.white)
+                    .padding(14)
+                    .background(.black.opacity(0.8), in: RoundedRectangle(cornerRadius: 10))
+                    .frame(maxWidth: 340)
+                    .padding(.horizontal, 20)
+                    .frame(maxHeight: laptopActive ? size.height * 0.50 : .infinity)
+                    .frame(maxHeight: .infinity, alignment: laptopActive ? .top : .center)
+                    .allowsHitTesting(false)
                 }
             }
             .onChange(of: size) { _, newSize in
@@ -62,6 +71,9 @@ struct SessionView: View {
                     .ignoresSafeArea()
                     .preferredColorScheme(.dark)
             }
+        }
+        .task(id: vm.isVMRunning) {
+            await vm.waitForFirstFrame()
         }
         .ignoresSafeArea()
         .statusBarHidden(true)
@@ -677,7 +689,7 @@ struct SessionView: View {
                         uiHaptic.impactOccurred()
                         vm.startOrRetry()
                     } label: {
-                        Text(vm.isJITLive ? "BOOT WINDOWS 11" : "RETRY BOOT")
+                        Text("BOOT WINDOWS 11")
                             .font(.system(size: 11, weight: .semibold, design: .monospaced))
                             .tracking(1.1)
                             .foregroundStyle(Color(red: 0.04, green: 0.05, blue: 0.09))

@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 
 static WinIOSBridge *s_shared_bridge = nil;
+static NSString *const kReadyToBoot = @"Ready to boot Windows";
 static NSString *const kGuestMemoryMode = @"winios.guestMemoryMode";
 static NSString *const kDirect3DEnabled = @"winios.direct3DEnabled";
 
@@ -27,6 +28,7 @@ static BOOL regularFileAtPath(NSString *path, unsigned long long minBytes) {
     atomic_bool _vmRunning;
     BOOL _starting;
     BOOL _unpacking;
+    BOOL _reportedMissingBootFiles;
     double _unpackProgress;
     dispatch_queue_t _diagQueue;
     dispatch_source_t _diagTimer;
@@ -94,7 +96,7 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
 
 - (instancetype)init {
     if ((self = [super init])) {
-        _bootStatus = @"Ready to boot Windows";
+        _bootStatus = kReadyToBoot;
         atomic_init(&_vmRunning, false);
         _metricsLock = OS_UNFAIR_LOCK_INIT;
         _screenSizePts = CGSizeZero;
@@ -317,6 +319,28 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     return [self missingBootFilesInDirectory:[self machineDirectory]].count == 0;
 }
 
+- (BOOL)checkBootFilesInDirectory:(NSString *)dir {
+    NSArray<NSString *> *missing = [self missingBootFilesInDirectory:dir];
+    if (missing.count) {
+        NSString *appName = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleDisplayName"] ?: @"WindowsiOS";
+        NSString *message = [NSString stringWithFormat:
+            @"In the Files app, add %@ to %@/Machines/Win11, then tap Boot Windows 11.",
+            [missing componentsJoinedByString:@", "], appName];
+        _reportedMissingBootFiles = YES;
+        if (![self.bootStatus isEqualToString:message]) [self reportBootStatus:message];
+        return NO;
+    }
+    if (_reportedMissingBootFiles) {
+        _reportedMissingBootFiles = NO;
+        [self reportBootStatus:kReadyToBoot];
+    }
+    return YES;
+}
+
+- (BOOL)refreshBootFilesStatus {
+    return [self checkBootFilesInDirectory:[self machineDirectory]];
+}
+
 - (void)updateUnpackProgress:(double)frac {
     if (!_unpacking) return;
     _unpackProgress = frac;
@@ -376,15 +400,7 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     if (_vmRunning || _starting || _unpacking) return;
 
     NSString *dir = [self machineDirectory];
-    NSArray<NSString *> *missing = [self missingBootFilesInDirectory:dir];
-    if (missing.count) {
-        NSString *appName = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleDisplayName"] ?: @"WindowsiOS";
-        NSString *folder = [dir isEqualToString:[self documentsPath]] ?
-            appName : [appName stringByAppendingPathComponent:@"Machines/Win11"];
-        [self reportBootStatus:[NSString stringWithFormat:@"Add %@ to %@ in the Files app, then try again.",
-                               [missing componentsJoinedByString:@", "], folder]];
-        return;
-    }
+    if (![self checkBootFilesInDirectory:dir]) return;
 
     if (!self.isJITLive) {
         [self tryAcquireJIT:YES];

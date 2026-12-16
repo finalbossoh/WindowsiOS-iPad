@@ -330,6 +330,12 @@ static uint64_t quick_frame_hash(const uint8_t *px, uint32_t w, uint32_t h, uint
     [cb addCompletedHandler:^(id<MTLCommandBuffer> finished) {
         if (finished.status == MTLCommandBufferStatusCompleted) {
             atomic_fetch_add_explicit(&self->framesPresented, 1, memory_order_relaxed);
+        } else {
+            // The guest can leave the same boot frame on screen while loading.
+            // Invalidate the cached presentation so the next tick retries it.
+            os_unfair_lock_lock(&self->lock);
+            self->lastDrawableSize = CGSizeZero;
+            os_unfair_lock_unlock(&self->lock);
         }
         dispatch_semaphore_signal(self->frameSlot);
     }];

@@ -46,6 +46,7 @@ typedef NS_ENUM(NSInteger, WinIOSGuestMemoryMode) {
 - (BOOL)tryAcquireJIT:(BOOL)detachAfter;
 
 - (BOOL)hasProvisionedMachine;
+- (BOOL)refreshBootFilesStatus;
 - (void)prepareAndStartWithLayer:(nullable CAMetalLayer *)layer;
 - (void)bindMetalLayer:(nullable CAMetalLayer *)layer;
 - (void)unbindMetalLayer:(CAMetalLayer *)layer;

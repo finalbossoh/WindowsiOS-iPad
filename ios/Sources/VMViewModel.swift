@@ -71,6 +71,7 @@ final class VMViewModel: ObservableObject {
     @Published var fbWidth: UInt32 = 0
     @Published var fbHeight: UInt32 = 0
     @Published var presentedFrames: UInt64 = 0
+    @Published private(set) var firstFrameDelayed = false
     @Published var availableMemoryMB: UInt64 = 0
     @Published var guestMemoryMode = WinIOSBridge.shared.guestMemoryMode {
         didSet { WinIOSBridge.shared.guestMemoryMode = guestMemoryMode }
@@ -273,15 +274,15 @@ final class VMViewModel: ObservableObject {
 
     func onAppBecameActive() {
         let b = WinIOSBridge.shared
+        defer { syncFromBridge() }
         if !b.isJITLive && b.isDebuggerAttached {
             _ = b.tryAcquireJIT(true)
         }
-        syncFromBridge()
-        if b.isJITLive && !b.isVMRunning && !b.isStarting && !b.isUnpacking &&
-            !didAutoLaunchAttempt && b.hasProvisionedMachine() {
+        guard !b.isVMRunning && !b.isStarting && !b.isUnpacking else { return }
+        let bootFilesReady = b.refreshBootFilesStatus()
+        if b.isJITLive && !didAutoLaunchAttempt && bootFilesReady {
             didAutoLaunchAttempt = true
             b.prepareAndStart(with: nil)
-            syncFromBridge()
         }
     }
 
@@ -292,6 +293,28 @@ final class VMViewModel: ObservableObject {
             didAutoLaunchAttempt = true
         }
         syncFromBridge()
+    }
+
+    func waitForFirstFrame() async {
+        firstFrameDelayed = false
+        let bridge = WinIOSBridge.shared
+        let clock = ContinuousClock()
+        let helpDeadline = clock.now + .seconds(30)
+        while isVMRunning && presentedFrames == 0 && !Task.isCancelled {
+            let frames = bridge.presentedFrames
+            if frames > 0 {
+                presentedFrames = frames
+                return
+            }
+            if !firstFrameDelayed && clock.now >= helpDeadline {
+                firstFrameDelayed = true
+            }
+            do {
+                try await Task.sleep(for: .milliseconds(500))
+            } catch {
+                return
+            }
+        }
     }
 
     func requestStikDebugJIT() {

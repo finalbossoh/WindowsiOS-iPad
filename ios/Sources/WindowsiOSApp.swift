@@ -10,10 +10,7 @@ struct WindowsiOSApp: App {
         WindowGroup {
             SessionView(vm: viewModel)
                 .preferredColorScheme(.dark)
-                .onAppear {
-                    viewModel.onAppBecameActive()
-                }
-                .onChange(of: scenePhase) { _, newPhase in
+                .onChange(of: scenePhase, initial: true) { _, newPhase in
                     if newPhase == .active {
                         viewModel.onAppBecameActive()
                     } else if newPhase == .background {

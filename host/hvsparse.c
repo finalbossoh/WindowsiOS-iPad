@@ -1,5 +1,6 @@
 #include "hvsparse.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,13 +24,33 @@ static int read_all(int fd, void *p, size_t n) {
     uint8_t *b = p;
     while (n) {
         ssize_t r = read(fd, b, n);
+        if (r < 0 && errno == EINTR) continue;
         if (r <= 0) return -1;
         b += r, n -= (size_t)r;
     }
     return 0;
 }
 
+static int write_at(int fd, const uint8_t *buf, size_t size, off_t offset) {
+    while (size) {
+        ssize_t written = pwrite(fd, buf, size, offset);
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) return -1;
+        buf += written;
+        size -= (size_t)written;
+        offset += written;
+    }
+    return 0;
+}
+
 static int all_zero(const uint8_t *p, size_t n) {
+    while (n >= sizeof(uint64_t)) {
+        uint64_t word;
+        memcpy(&word, p, sizeof word);
+        if (word) return 0;
+        p += sizeof word;
+        n -= sizeof word;
+    }
     for (size_t i = 0; i < n; i++)
         if (p[i]) return 0;
     return 1;
@@ -82,14 +103,29 @@ int hv_sparse_unpack(const char *src, const char *dst, void (*progress)(uint64_t
     char magic[8];
     uint64_t size;
     if (in < 0 || out < 0 || !buf || read_all(in, magic, 8) || memcmp(magic, "HVSPARSE", 8) || read_all(in, &size, 8)) goto done;
-    if (ftruncate(out, (off_t)size) != 0) goto done; /* the holes stay holes */
+    if (size > INT64_MAX || ftruncate(out, (off_t)size) != 0) goto done;
+
+    struct stat st;
+    uint64_t packed_size = 0;
+    uint64_t packed_bytes = sizeof magic + sizeof size;
+    if (progress && fstat(in, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0)
+        packed_size = (uint64_t)st.st_size;
+
     for (;;) {
         uint64_t rec[2];
-        if (read_all(in, rec, 16)) goto done;
+        if (read_all(in, rec, sizeof rec)) goto done;
         if (!rec[1]) break;
-        if (rec[1] > CHUNK || rec[0] + rec[1] > size) goto done;
-        if (read_all(in, buf, rec[1]) || pwrite(out, buf, rec[1], (off_t)rec[0]) != (ssize_t)rec[1]) goto done;
-        if (progress) progress(rec[0] + rec[1], size, opaque);
+        if (rec[1] > CHUNK || rec[0] > size || rec[1] > size - rec[0]) goto done;
+        if (read_all(in, buf, rec[1]) || write_at(out, buf, rec[1], (off_t)rec[0])) goto done;
+        if (progress) {
+            packed_bytes += sizeof rec + rec[1];
+            progress(packed_size ? packed_bytes : rec[0] + rec[1],
+                     packed_size ? packed_size : size, opaque);
+        }
+    }
+    if (progress) {
+        uint64_t total = packed_size ? packed_size : size;
+        progress(total, total, opaque);
     }
     rc = fsync(out);
 done:

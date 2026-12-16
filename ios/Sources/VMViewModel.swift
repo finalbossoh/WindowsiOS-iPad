@@ -111,9 +111,6 @@ final class VMViewModel: ObservableObject {
         }
         syncFromBridge()
         startOAuthPoller()
-        Task { @MainActor [weak self] in
-            self?.onAppBecameActive()
-        }
     }
 
     private func startOAuthPoller() {

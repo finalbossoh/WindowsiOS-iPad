@@ -344,7 +344,13 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
 - (void)updateUnpackProgress:(double)frac {
     if (!_unpacking) return;
     _unpackProgress = frac;
-    [self reportBootStatus:[NSString stringWithFormat:@"Unpacking Windows 11 disk (%.0f%%)…", frac * 100.0]];
+    if (frac >= 1.0) {
+        [self reportBootStatus:@"Saving the Windows 11 disk…"];
+    } else {
+        // Keep frequent progress updates in memory while APFS writes the disk image.
+        self.bootStatus = [NSString stringWithFormat:@"Unpacking Windows 11 disk (%d%%)…", (int)(frac * 100.0)];
+        [self notifyChanged];
+    }
 }
 
 - (void)reportBootStatus:(NSString *)status {
@@ -412,7 +418,8 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
 
     if (![self hasRawDiskImageAt:dir]) {
         _unpacking = YES;
-        [self updateUnpackProgress:0.0];
+        _unpackProgress = 0.0;
+        [self reportBootStatus:@"Unpacking Windows 11 disk…"];
 
         NSString *src = [dir stringByAppendingPathComponent:@"windows11.hvsparse"];
         NSString *dst = [dir stringByAppendingPathComponent:@"windows11.img"];

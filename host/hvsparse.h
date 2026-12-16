@@ -12,7 +12,9 @@
 int hv_sparse_pack(const char *src, const char *dst);
 /* The same; progress(position, size, opaque) may be NULL. */
 int hv_sparse_pack_progress(const char *src, const char *dst, void (*progress)(uint64_t done, uint64_t total, void *opaque), void *opaque);
-/* Both: unpack into a sparse file. progress(done, total, opaque) may be NULL. Returns 0 or -1. */
+/* Unpack into a sparse file. The optional progress callback reports archive bytes processed
+   (logical offsets for streams) and reaches its total before the output is synced.
+   Returns 0 after syncing and closing the output, or -1 on error. */
 int hv_sparse_unpack(const char *src, const char *dst, void (*progress)(uint64_t done, uint64_t total, void *opaque), void *opaque);
 
 #endif

@@ -48,7 +48,22 @@ jobs:
           pkg-config --version
       - name: Prepare the Metal runtime and Windows driver
         run: python ios/scripts/fetch_windows_directx.py
-      - name: Build the iOS libraries
+      - name: Identify the iOS toolchain
+        id: toolchain
+        run: |
+          version="$(xcodebuild -version | awk '/^Build version / {print $3}')"
+          test -n "$version"
+          echo "xcode=$version" >> "$GITHUB_OUTPUT"
+      - name: Restore the cross-compiled iOS dependencies
+        id: ios-deps
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ios/deps/include/slirp
+            ios/deps/lib
+          key: ipad-ios-deps-${{ runner.arch }}-${{ steps.toolchain.outputs.xcode }}-${{ hashFiles('scripts/build_ios_deps.sh', '.github/workflows/ipad-build.yml') }}
+      - name: Compile the iOS dependencies
+        if: steps.ios-deps.outputs.cache-hit != 'true'
         run: |
           if ! ./scripts/build_ios_deps.sh; then
             for log in work/ios_deps_build/*.log; do
@@ -59,7 +74,16 @@ jobs:
             done
             exit 1
           fi
-          make -j4 ios-lib
+      - name: Save the cross-compiled iOS dependencies
+        if: steps.ios-deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ios/deps/include/slirp
+            ios/deps/lib
+          key: ${{ steps.ios-deps.outputs.cache-primary-key }}
+      - name: Build the VM library
+        run: make -j4 ios-lib
       - name: Build the arm64 app
         working-directory: ios
         run: |

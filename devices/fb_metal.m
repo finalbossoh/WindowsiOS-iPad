@@ -409,7 +409,10 @@ void *hv_fb_copy_image(HvFbDisplay *fb) {
                 rgb = scanout.fourcc == WIN_RAMFB_XBGR;
                 id<MTLTexture> imported = (__bridge id<MTLTexture>)hv_virtio_gpu_metal_texture(fb->gpu, &scanout);
                 if (copy && imported) {
-                    [imported getBytes:copy bytesPerRow:rowBytes region:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+                    [imported getBytes:copy
+                          bytesPerRow:rowBytes
+                           fromRegion:MTLRegionMake2D(0, 0, w, h)
+                          mipmapLevel:0];
                 } else if (copy && !hv_virtio_gpu_frame_blit(fb->gpu, &scanout, copy, rowBytes * h, rowBytes)) {
                     free(copy);
                     copy = NULL;

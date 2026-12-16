@@ -4,6 +4,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <TargetConditionals.h>
 #include <os/lock.h>
+#include <errno.h>
 #include <pthread.h>
 #include <pthread/qos.h>
 #include <signal.h>
@@ -19,6 +20,7 @@
 #include "dispatch.h"
 #include "net_slirp.h"
 #include "share.h"
+#include "virtio_gpu.h"
 
 static HvMachine m;
 static HvCpu cpus[HV_MAX_CPUS];
@@ -30,6 +32,12 @@ static HvDisk disk1 = {.fd = -1};
 static int net_on;
 static int share_on;
 static _Atomic int stop_requested;
+static WinRam managed_ram = {.fd = -1};
+static _Atomic int storage_ram_active, ram_pressure, ram_io_error, metal_gpu_ready;
+static pthread_t ram_writer, kicker;
+static os_unfair_lock disk_lock = OS_UNFAIR_LOCK_INIT;
+static os_unfair_lock control_lock = OS_UNFAIR_LOCK_INIT;
+static int guest_active;
 
 static os_unfair_lock display_lock = OS_UNFAIR_LOCK_INIT;
 static CFTypeRef display_layer;
@@ -44,6 +52,7 @@ HvWinVirt *hv_winvm_board(void) { return &board; }
 
 const char *hv_winvm_reason_name(int r) {
     switch (r) {
+    case -1: return "guest RAM storage writeback failed";
     case HV_EXIT_HALT: return "halt";
     case HV_EXIT_WFI: return "wfi with nothing to wake it";
     case HV_EXIT_UNSUPPORTED: return "unsupported instruction";
@@ -122,54 +131,123 @@ void hv_winvm_set_display_layer(void *layer) {
 }
 
 int hv_winvm_display_size(uint32_t *w, uint32_t *h) {
+    os_unfair_lock_lock(&display_lock);
     HvFbDisplay *fb = atomic_load_explicit(&display_fb, memory_order_acquire);
-    if (!fb) return -1;
     const uint8_t *px = NULL;
     uint32_t fw = 0, fh = 0, st = 0;
-    if (hv_fb_display_get_frame(fb, &px, &fw, &fh, &st) != 0) return -1;
+    int result = -1;
+    if (fb && fb->gpu) {
+        WinRamfb frame;
+        hv_dev_lock(fb->m);
+        if (hv_virtio_gpu_frame_info(fb->gpu, &frame) == 1) {
+            fw = frame.width;
+            fh = frame.height;
+            result = 0;
+        }
+        hv_dev_unlock(fb->m);
+    }
+    if (result != 0) result = hv_fb_display_get_frame(fb, &px, &fw, &fh, &st);
+    os_unfair_lock_unlock(&display_lock);
+    if (result != 0) return -1;
     if (w) *w = fw;
     if (h) *h = fh;
     return 0;
 }
 
 uint64_t hv_winvm_display_frames(void) {
+    os_unfair_lock_lock(&display_lock);
     HvFbDisplay *fb = atomic_load_explicit(&display_fb, memory_order_acquire);
-    return fb ? hv_fb_metal_frames(fb) : 0;
+    uint64_t frames = hv_fb_metal_frames(fb);
+    os_unfair_lock_unlock(&display_lock);
+    return frames;
 }
 
 int hv_winvm_save_png(const char *path) {
+    os_unfair_lock_lock(&display_lock);
     HvFbDisplay *fb = atomic_load_explicit(&display_fb, memory_order_acquire);
-    return fb ? hv_fb_save_png(fb, path) : -1;
+    int result = hv_fb_save_png(fb, path);
+    os_unfair_lock_unlock(&display_lock);
+    return result;
+}
+
+int hv_winvm_uses_storage_ram(void) { return atomic_load(&storage_ram_active); }
+int hv_winvm_metal_gpu_ready(void) { return atomic_load(&metal_gpu_ready); }
+void hv_winvm_memory_pressure(void) { atomic_store(&ram_pressure, 1); }
+
+static void attach_metal_gpu(const char *frameworks) {
+    if (!frameworks || !*frameworks || !board.fb) return;
+    WinGpuBackend backend;
+    char error[256] = {0};
+    if (win_gpu_backend_open(&backend, frameworks, error, sizeof error) != 0) {
+        fprintf(stderr, "winvm: %s; using RAM framebuffer\n", error);
+        return;
+    }
+    board.fb->gpu = hv_virtio_gpu_create(&m, board.pcie, &backend);
+    if (!board.fb->gpu) {
+        backend.destroy(backend.opaque);
+        fprintf(stderr, "winvm: could not attach VirtIO GPU; using RAM framebuffer\n");
+        return;
+    }
+    atomic_store(&metal_gpu_ready, 1);
+}
+
+static void close_boot_files(void) {
+    hv_pflash_close(board.flash0);
+    hv_pflash_close(board.flash1);
+    board.flash0 = board.flash1 = NULL;
+    free(board.dtb);
+    board.dtb = NULL;
+    os_unfair_lock_lock(&disk_lock);
+    hv_disk_close(&disk0);
+    hv_disk_close(&disk1);
+    os_unfair_lock_unlock(&disk_lock);
 }
 
 int hv_winvm_create(const HvWinVmConfig *c, char *err, size_t errlen) {
     if (!c || !c->code_fd || !c->vars_fd)
         return fail(err, errlen, "UEFI firmware (code.fd) and NVRAM (vars.fd) are required.");
 
+    uint64_t ram_mb = c->ram_mb ? c->ram_mb : 4096;
+    if (ram_mb > UINT64_MAX >> 20) return fail(err, errlen, "Invalid guest RAM size.");
+    uint64_t ram_bytes = ram_mb << 20;
+    void *ram = c->prealloc_ram;
+    if (c->ram_directory) {
+        if (win_ram_open(&managed_ram, ram_bytes, c->available_mem_bytes, c->ram_mode,
+                         c->ram_directory, err, errlen) != 0) return -1;
+        ram = managed_ram.data;
+    }
+    atomic_store(&metal_gpu_ready, 0);
+    atomic_store(&storage_ram_active, managed_ram.file_backed);
+    atomic_store(&ram_pressure, 0);
+    atomic_store(&ram_io_error, 0);
     atomic_store(&stop_requested, 0);
-
-    struct sigaction ill = {.sa_flags = SA_SIGINFO | SA_ONSTACK};
-    ill.sa_sigaction = on_ill;
-    sigaction(SIGILL, &ill, &prior_ill);
-    sigaction(SIGBUS, &ill, &prior_bus);
-    sigaction(SIGSEGV, &ill, &prior_segv);
-    signal(SIGPIPE, SIG_IGN);
+    const char *error = NULL;
+    int machine_started = 0;
+    memset(&board, 0, sizeof board);
 
     HvDisk *d0_ptr = NULL, *d1_ptr = NULL;
     if (c->disk0 && *c->disk0) {
-        if (hv_disk_open(&disk0, c->disk0, 0, 0) != 0)
-            return fail(err, errlen, "Cannot open primary NVMe disk image.");
+        if (hv_disk_open(&disk0, c->disk0, 0, 0) != 0) {
+            error = "Cannot open primary NVMe disk image.";
+            goto failed;
+        }
         d0_ptr = &disk0;
     }
     if (c->disk1 && *c->disk1) {
-        if (hv_disk_open(&disk1, c->disk1, 0, 1) != 0)
-            return fail(err, errlen, "Cannot open secondary/installer disk image.");
+        if (hv_disk_open(&disk1, c->disk1, 0, 1) != 0) {
+            error = "Cannot open secondary/installer disk image.";
+            goto failed;
+        }
         d1_ptr = &disk1;
     }
 
     size_t jit = c->jit_bytes ? c->jit_bytes : ((size_t)768 << 20);
+    machine_started = 1;
     int r = c->jit_rx ? hv_machine_init_jit(&m, c->jit_rx, c->jit_rw, jit) : hv_machine_init(&m, jit);
-    if (r != 0) return fail(err, errlen, "Cannot initialize ARM64 JIT region (is JIT active?).");
+    if (r != 0) {
+        error = "Cannot initialize ARM64 JIT region (is JIT active?).";
+        goto failed;
+    }
 
 #if TARGET_OS_IPHONE
     /* Defer synchronous guest NVMe FLUSH fsyncs on iOS APFS NAND; explicit host checkpoints call hv_disk_sync(). */
@@ -182,13 +260,21 @@ int hv_winvm_create(const HvWinVmConfig *c, char *err, size_t errlen) {
     ncpus = c->ncpus < 1 ? 1 : c->ncpus > HV_MAX_CPUS ? HV_MAX_CPUS : c->ncpus;
     m.big_lock_on = ncpus > 1 && getenv("HV_BIG_LOCK") != NULL;
 
-    uint64_t ram_bytes = (c->ram_mb ? c->ram_mb : 4096ULL) << 20;
     static const uint8_t mac[6] = {0x02, 0x57, 0x49, 0x4e, 0x00, 0x01};
-    if (hv_winvirt_create(&board, &m, cpus, ncpus, ram_bytes, c->prealloc_ram, c->code_fd, c->vars_fd,
+    if (hv_winvirt_create(&board, &m, cpus, ncpus, ram_bytes, ram, c->code_fd, c->vars_fd,
                           d0_ptr, d1_ptr, mac, c->enable_sound) != 0) {
-        return fail(err, errlen, "Cannot create virtual ARM64 Windows board (insufficient RAM or missing firmware).");
+        error = "Cannot create virtual ARM64 Windows board (insufficient RAM or missing firmware).";
+        goto failed;
     }
+    attach_metal_gpu(c->gpu_frameworks);
     hv_winvirt_reset_cpu(&board);
+
+    struct sigaction ill = {.sa_flags = SA_SIGINFO | SA_ONSTACK};
+    ill.sa_sigaction = on_ill;
+    sigaction(SIGILL, &ill, &prior_ill);
+    sigaction(SIGBUS, &ill, &prior_bus);
+    sigaction(SIGSEGV, &ill, &prior_segv);
+    signal(SIGPIPE, SIG_IGN);
 
     share_on = 0;
     if (c->share_dir && *c->share_dir && c->share_sock && *c->share_sock) {
@@ -208,8 +294,18 @@ int hv_winvm_create(const HvWinVmConfig *c, char *err, size_t errlen) {
     if (display_layer_set && board.fb) hv_fb_metal_set_layer(board.fb, (void *)display_layer);
     atomic_store_explicit(&display_fb, board.fb, memory_order_release);
     os_unfair_lock_unlock(&display_lock);
+    os_unfair_lock_lock(&control_lock);
+    guest_active = 1;
+    os_unfair_lock_unlock(&control_lock);
 
     return 0;
+
+failed:
+    close_boot_files();
+    if (machine_started) hv_machine_free(&m);
+    win_ram_close(&managed_ram);
+    atomic_store(&storage_ram_active, 0);
+    return fail(err, errlen, error);
 }
 
 static void *kicker_thread(void *unused) {
@@ -221,6 +317,22 @@ static void *kicker_thread(void *unused) {
         usleep(1000);
 #endif
         hv_machine_kick_all(&m);
+    }
+    return NULL;
+}
+
+static void *ram_writer_thread(void *unused) {
+    (void)unused;
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+    while (!atomic_load(&stop_requested)) {
+        size_t budget = atomic_exchange(&ram_pressure, 0) ? (128u << 20) : (16u << 20);
+        if (win_ram_writeback(&managed_ram, budget) != 0) {
+            fprintf(stderr, "winvm: guest RAM writeback: %s\n", strerror(errno));
+            atomic_store(&ram_io_error, 1);
+            hv_winvm_stop();
+            break;
+        }
+        usleep(250000);
     }
     return NULL;
 }
@@ -261,7 +373,9 @@ static void join_secondaries(void) {
 }
 
 void hv_winvm_flush_disks(void) {
+    os_unfair_lock_lock(&disk_lock);
     if (disk0.fd >= 0) hv_disk_sync(&disk0);
+    os_unfair_lock_unlock(&disk_lock);
 }
 
 int hv_winvm_run_cpu0(void) {
@@ -298,7 +412,14 @@ int hv_winvm_run_cpu0(void) {
                 board.flash1->wcycle = 0;
                 board.flash1->status = 0x80;
             }
-            if (board.fb) board.fb->active = 0;
+            if (board.fb) {
+                pthread_mutex_lock(&board.fb->mu);
+                board.fb->active = 0;
+                pthread_mutex_unlock(&board.fb->mu);
+                hv_dev_lock(&m);
+                hv_virtio_gpu_reset(board.fb->gpu);
+                hv_dev_unlock(&m);
+            }
             hv_winvirt_reset_cpu(&board);
             m.flush_pending = 1;
             spawn_secondaries();
@@ -308,81 +429,145 @@ int hv_winvm_run_cpu0(void) {
     }
 }
 
-static void *cpu0_thread(void *unused) {
-    (void)unused;
-    int r = hv_winvm_run_cpu0();
+static void finish_cpu0(int reason) {
     atomic_store(&stop_requested, 1);
     join_secondaries();
-    if (exit_cb) exit_cb(r);
+    if (kicker) {
+        pthread_join(kicker, NULL);
+        kicker = 0;
+    }
+    if (ram_writer) {
+        pthread_join(ram_writer, NULL);
+        ram_writer = 0;
+    }
+#if TARGET_OS_IPHONE
+    if (net_on) {
+        hv_net_detach();
+        net_on = 0;
+    }
+    hv_audio_shutdown();
+    os_unfair_lock_lock(&display_lock);
+    atomic_store_explicit(&display_fb, NULL, memory_order_release);
+    if (board.fb) {
+        hv_fb_metal_stop(board.fb);
+        hv_virtio_gpu_destroy_metal(board.fb->gpu);
+        pthread_mutex_destroy(&board.fb->mu);
+        free(board.fb);
+        board.fb = NULL;
+    }
+    atomic_store(&metal_gpu_ready, 0);
+    os_unfair_lock_unlock(&display_lock);
+    os_unfair_lock_lock(&control_lock);
+    guest_active = 0;
+    close_boot_files();
+    hv_machine_free(&m);
+    win_ram_close(&managed_ram);
+    atomic_store(&storage_ram_active, 0);
+    sigaction(SIGILL, &prior_ill, NULL);
+    sigaction(SIGBUS, &prior_bus, NULL);
+    sigaction(SIGSEGV, &prior_segv, NULL);
+    os_unfair_lock_unlock(&control_lock);
+#endif
+    if (exit_cb) exit_cb(atomic_load(&ram_io_error) ? -1 : reason);
+}
+
+static void *cpu0_thread(void *unused) {
+    (void)unused;
+    finish_cpu0(hv_winvm_run_cpu0());
     return NULL;
 }
 
 void hv_winvm_start(int spawn_cpu0, void (*on_exit)(int reason)) {
     exit_cb = on_exit;
     spawn_secondaries();
-    pthread_t kt;
-    pthread_create(&kt, NULL, kicker_thread, NULL);
-    pthread_detach(kt);
+    if (pthread_create(&kicker, NULL, kicker_thread, NULL) != 0) kicker = 0;
+    if (managed_ram.file_backed && pthread_create(&ram_writer, NULL, ram_writer_thread, NULL) != 0) {
+        ram_writer = 0;
+        fprintf(stderr, "winvm: background RAM writeback unavailable\n");
+    }
     if (spawn_cpu0) {
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         pthread_attr_setstacksize(&attr, 8u << 20);
         pthread_t ct;
-        pthread_create(&ct, &attr, cpu0_thread, NULL);
-        pthread_detach(ct);
+        int started = pthread_create(&ct, &attr, cpu0_thread, NULL);
         pthread_attr_destroy(&attr);
+        if (started == 0) pthread_detach(ct);
+        else finish_cpu0(HV_EXIT_UNSUPPORTED);
+    } else if (kicker) {
+        pthread_detach(kicker);
+        kicker = 0;
     }
 }
 
 void hv_winvm_stop(void) {
-    atomic_store(&stop_requested, 1);
+    os_unfair_lock_lock(&control_lock);
+    if (!guest_active || atomic_exchange(&stop_requested, 1)) {
+        os_unfair_lock_unlock(&control_lock);
+        return;
+    }
+#if !TARGET_OS_IPHONE
     hv_audio_shutdown();
+#endif
     for (int i = 0; i < ncpus; i++) cpus[i].halted = 3;
     hv_machine_kick_all(&m);
     for (int i = 0; i < ncpus; i++) hv_cpu_wake(&cpus[i]);
     hv_winvm_flush_disks();
+    os_unfair_lock_unlock(&control_lock);
 }
 
 void hv_winvm_power_button(void) {
-    hv_winvirt_power_button(&board);
+    os_unfair_lock_lock(&control_lock);
+    if (guest_active) hv_winvirt_power_button(&board);
+    os_unfair_lock_unlock(&control_lock);
 }
 
 void hv_winvm_key_hid(uint8_t usage, int down) {
-    if (board.usb) hv_xhci_key(board.usb, usage, down);
+    os_unfair_lock_lock(&control_lock);
+    if (guest_active && board.usb) hv_xhci_key(board.usb, usage, down);
+    os_unfair_lock_unlock(&control_lock);
 }
 
 void hv_winvm_key_linux(uint16_t code, int down) {
-    if (board.usb) hv_xhci_key_linux(board.usb, code, down);
+    os_unfair_lock_lock(&control_lock);
+    if (guest_active && board.usb) hv_xhci_key_linux(board.usb, code, down);
+    os_unfair_lock_unlock(&control_lock);
 }
 
 void hv_winvm_tablet(double x_norm, double y_norm, uint8_t buttons, int8_t wheel) {
-    if (!board.usb) return;
     if (x_norm < 0.0) x_norm = 0.0;
     if (x_norm > 1.0) x_norm = 1.0;
     if (y_norm < 0.0) y_norm = 0.0;
     if (y_norm > 1.0) y_norm = 1.0;
     int ax = (int)(x_norm * 32767.0 + 0.5);
     int ay = (int)(y_norm * 32767.0 + 0.5);
-    hv_xhci_tablet(board.usb, ax, ay, buttons, wheel);
+    os_unfair_lock_lock(&control_lock);
+    if (guest_active && board.usb) hv_xhci_tablet(board.usb, ax, ay, buttons, wheel);
+    os_unfair_lock_unlock(&control_lock);
 }
 
 void hv_winvm_send_ctrl_alt_del(void) {
-    if (!board.usb) return;
-    /* Left Ctrl (0xe0), Left Alt (0xe2), Delete (0x4c) */
-    hv_xhci_key(board.usb, 0xe0, 1);
-    hv_xhci_key(board.usb, 0xe2, 1);
-    hv_xhci_key(board.usb, 0x4c, 1);
-    hv_xhci_key(board.usb, 0x4c, 0);
-    hv_xhci_key(board.usb, 0xe2, 0);
-    hv_xhci_key(board.usb, 0xe0, 0);
+    os_unfair_lock_lock(&control_lock);
+    if (guest_active && board.usb) {
+        /* Left Ctrl (0xe0), Left Alt (0xe2), Delete (0x4c) */
+        hv_xhci_key(board.usb, 0xe0, 1);
+        hv_xhci_key(board.usb, 0xe2, 1);
+        hv_xhci_key(board.usb, 0x4c, 1);
+        hv_xhci_key(board.usb, 0x4c, 0);
+        hv_xhci_key(board.usb, 0xe2, 0);
+        hv_xhci_key(board.usb, 0xe0, 0);
+    }
+    os_unfair_lock_unlock(&control_lock);
 }
 
 void hv_winvm_usb_stats(int *kbd_ready, int *tab_ready, uint64_t *delivered) {
-    HvXhci *x = board.usb;
+    os_unfair_lock_lock(&control_lock);
+    HvXhci *x = guest_active ? board.usb : NULL;
     if (!x) {
         if (kbd_ready) *kbd_ready = 0;
         if (tab_ready) *tab_ready = 0;
         if (delivered) *delivered = 0;
+        os_unfair_lock_unlock(&control_lock);
         return;
     }
     pthread_mutex_lock(&x->mu);
@@ -392,12 +577,15 @@ void hv_winvm_usb_stats(int *kbd_ready, int *tab_ready, uint64_t *delivered) {
     if (tab_ready) *tab_ready = (ts >= 1 && ts <= HV_XHCI_SLOTS && x->slots[ts].ep_running[3]) ? 1 : 0;
     if (delivered) *delivered = x->delivered;
     pthread_mutex_unlock(&x->mu);
+    os_unfair_lock_unlock(&control_lock);
 }
 
 void hv_winvm_engine_stats(uint64_t *jit_used_bytes, uint64_t *jit_cap_bytes,
                            uint64_t *jit_full_flushes, uint64_t *wfi_ticks) {
-    if (jit_used_bytes) *jit_used_bytes = (uint64_t)m.jit.used * 4ull;
-    if (jit_cap_bytes) *jit_cap_bytes = (uint64_t)m.jit.capacity * 4ull;
-    if (jit_full_flushes) *jit_full_flushes = m.stats.flush_full;
-    if (wfi_ticks) *wfi_ticks = m.stats.wfi_ticks;
+    os_unfair_lock_lock(&control_lock);
+    if (jit_used_bytes) *jit_used_bytes = guest_active ? (uint64_t)m.jit.used * 4ull : 0;
+    if (jit_cap_bytes) *jit_cap_bytes = guest_active ? (uint64_t)m.jit.capacity * 4ull : 0;
+    if (jit_full_flushes) *jit_full_flushes = guest_active ? m.stats.flush_full : 0;
+    if (wfi_ticks) *wfi_ticks = guest_active ? m.stats.wfi_ticks : 0;
+    os_unfair_lock_unlock(&control_lock);
 }

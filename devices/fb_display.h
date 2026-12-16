@@ -8,6 +8,8 @@
 #include "machine.h"
 #include "pcie.h"
 
+typedef struct HvVirtioGpu HvVirtioGpu;
+
 /* Linear framebuffer display supporting QEMU `ramfb` (etc/ramfb in fw_cfg, used by
    EDK2 ArmVirtQemu GOP -> winload.efi -> Windows 11 BasicDisplay.sys + DWM)
    as well as optional VBE/bochs scanout. Zero MMIO exits per pixel write! */
@@ -27,6 +29,7 @@ typedef struct HvFbDisplay {
 
     /* Metal presenter handle (created lazily by fb_metal.m) */
     void *metal;
+    HvVirtioGpu *gpu; /* Optional VirtIO scanout, accessed under the device lock. */
 } HvFbDisplay;
 
 HvFbDisplay *hv_fb_display_create(HvMachine *m, HvFwCfg *fw_cfg);
@@ -35,6 +38,7 @@ int hv_fb_display_get_frame(HvFbDisplay *fb, const uint8_t **pixels, uint32_t *w
 
 /* Metal layer presentation & PNG screenshot helpers (implemented in devices/fb_metal.m) */
 void hv_fb_metal_set_layer(HvFbDisplay *fb, void *ca_metal_layer);
+void hv_fb_metal_stop(HvFbDisplay *fb);
 uint64_t hv_fb_metal_frames(HvFbDisplay *fb);
 int hv_fb_save_png(HvFbDisplay *fb, const char *path);
 

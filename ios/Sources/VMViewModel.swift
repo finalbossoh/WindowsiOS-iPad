@@ -71,6 +71,13 @@ final class VMViewModel: ObservableObject {
     @Published var fbHeight: UInt32 = 0
     @Published var presentedFrames: UInt64 = 0
     @Published var availableMemoryMB: UInt64 = 0
+    @Published var guestMemoryMode = WinIOSBridge.shared.guestMemoryMode {
+        didSet { WinIOSBridge.shared.guestMemoryMode = guestMemoryMode }
+    }
+    @Published var direct3DEnabled = WinIOSBridge.shared.direct3DEnabled {
+        didSet { WinIOSBridge.shared.direct3DEnabled = direct3DEnabled }
+    }
+    let direct3DRuntimeInstalled = WinIOSBridge.shared.direct3DRuntimeInstalled
 
     @Published var usbKeyboardReady: Bool = false
     @Published var usbTabletReady: Bool = false

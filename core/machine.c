@@ -261,6 +261,7 @@ void hv_machine_free(HvMachine *m) {
     for (int i = 0; i < m->nram; i++) {
         free(m->ram[i].code_pages);
         free(m->ram[i].page_gen);
+        free(m->ram[i].whint);
     }
     free(m->blocks);
     for (int i = 0; i < HV_MAX_CPUS; i++) {

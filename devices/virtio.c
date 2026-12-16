@@ -31,7 +31,7 @@ static void add_cap(HvVirtio *v, uint8_t at, uint8_t next, uint8_t type, uint32_
     }
 }
 
-static void reset(HvVirtio *v) {
+void hv_virtio_reset(HvVirtio *v) {
     v->driver_features = 0;
     v->dfsel = v->gfsel = 0;
     v->status = 0;
@@ -39,6 +39,7 @@ static void reset(HvVirtio *v) {
     v->qsel = 0;
     for (int i = 0; i < v->nq; i++) v->q[i] = (HvVirtq){.size = HV_VIRTQ_MAX_SIZE};
     hv_pci_set_intx(&v->pci, 0);
+    if (v->reset) v->reset(v);
 }
 
 static uint64_t common_read(HvVirtio *v, uint64_t off) {
@@ -85,7 +86,7 @@ static void common_write(HvVirtio *v, uint64_t off, uint64_t val, unsigned size)
         }
         break;
     case 0x14:
-        if ((uint8_t)val == 0) reset(v);
+        if ((uint8_t)val == 0) hv_virtio_reset(v);
         else v->status = (uint8_t)val;
         break;
     case 0x16: v->qsel = (uint16_t)val; break;
@@ -158,7 +159,7 @@ void hv_virtio_init(HvVirtio *v, HvMachine *m, int device_id, uint32_t class_cod
     add_cap(v, 0x50, 0x60, 3, ISR, 1);
     add_cap(v, 0x60, 0x70, 4, DEVICE, 0x100);
     add_cap(v, 0x70, 0x00, 2, NOTIFY, NOTIFY_MULT * HV_VIRTQ_MAX);
-    reset(v);
+    hv_virtio_reset(v);
 }
 
 void hv_virtio_interrupt(HvVirtio *v) {

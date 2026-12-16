@@ -607,6 +607,21 @@ struct SessionView: View {
             }
 
             if !vm.isUnpacking {
+                if UIDevice.current.userInterfaceIdiom == .pad {
+                    Text("Guest memory · 4 GiB")
+                        .font(.footnote)
+                    Picker("Guest memory", selection: $vm.guestMemoryMode) {
+                        Text("Automatic").tag(WinIOSGuestMemoryMode.automatic)
+                        Text("RAM").tag(WinIOSGuestMemoryMode.physical)
+                        Text("Storage").tag(WinIOSGuestMemoryMode.storage)
+                    }
+                    .pickerStyle(.segmented)
+                    .accessibilityLabel("4 GiB guest memory backing")
+                }
+                if vm.direct3DRuntimeInstalled {
+                    Toggle("Direct3D 11 (experimental)", isOn: $vm.direct3DEnabled)
+                        .font(.footnote)
+                }
                 HStack(spacing: 10) {
                     if !vm.isJITLive {
                         Button {

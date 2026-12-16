@@ -7,10 +7,12 @@
 
 #include <os/lock.h>
 #include <stdatomic.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "fb_display.h"
+#include "virtio_gpu.h"
 
 static NSString *const kFbShaderSource =
     @"#include <metal_stdlib>\n"
@@ -19,18 +21,19 @@ static NSString *const kFbShaderSource =
      "    float4 pos [[position]];\n"
      "    float2 uv;\n"
      "};\n"
-     "vertex VOut fb_vs(uint vid [[vertex_id]], constant float2 &scale [[buffer(0)]]) {\n"
+     "vertex VOut fb_vs(uint vid [[vertex_id]], constant float4 &transform [[buffer(0)]]) {\n"
      "    const float2 quad[4] = { float2(-1,-1), float2(1,-1), float2(-1,1), float2(1,1) };\n"
      "    const float2 uvs[4]  = { float2(0,1),   float2(1,1),  float2(0,0),  float2(1,0) };\n"
      "    VOut o;\n"
-     "    o.pos = float4(quad[vid] * scale, 0.0, 1.0);\n"
+     "    o.pos = float4(quad[vid] * transform.xy + transform.zw, 0.0, 1.0);\n"
      "    o.uv  = uvs[vid];\n"
      "    return o;\n"
      "}\n"
-     "fragment float4 fb_fs(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) {\n"
+     "fragment float4 fb_fs(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]],\n"
+     "                       constant uint &useAlpha [[buffer(0)]]) {\n"
      "    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);\n"
      "    float4 c = tex.sample(s, in.uv);\n"
-     "    return float4(c.rgb, 1.0);\n"
+     "    return float4(c.rgb, useAlpha ? c.a : 1.0);\n"
      "}\n";
 
 @interface HvFbMetalPresenter : NSObject {
@@ -42,7 +45,9 @@ static NSString *const kFbShaderSource =
     id<MTLCommandQueue> queue;
     id<MTLRenderPipelineState> pipeline;
     id<MTLTexture> texture;
-    uint32_t texW, texH;
+    id<MTLTexture> cursorTexture;
+    NSMutableData *scanoutCopy;
+    dispatch_semaphore_t frameSlot;
     dispatch_source_t timer;
     _Atomic(uint64_t) framesPresented;
     uint64_t lastHash;
@@ -59,6 +64,7 @@ static NSString *const kFbShaderSource =
     if ((self = [super init])) {
         fb = display;
         lock = OS_UNFAIR_LOCK_INIT;
+        frameSlot = dispatch_semaphore_create(1);
         device = MTLCreateSystemDefaultDevice();
         if (device) {
             queue = [device newCommandQueue];
@@ -68,9 +74,14 @@ static NSString *const kFbShaderSource =
                 MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
                 pd.vertexFunction = [lib newFunctionWithName:@"fb_vs"];
                 pd.fragmentFunction = [lib newFunctionWithName:@"fb_fs"];
-                pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+                MTLRenderPipelineColorAttachmentDescriptor *color = pd.colorAttachments[0];
+                color.pixelFormat = MTLPixelFormatBGRA8Unorm;
+                color.blendingEnabled = YES;
+                color.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+                color.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
                 pipeline = [device newRenderPipelineStateWithDescriptor:pd error:&err];
             }
+            if (!pipeline) NSLog(@"WindowsiOS Metal pipeline: %@", err);
         }
     }
     return self;
@@ -78,10 +89,14 @@ static NSString *const kFbShaderSource =
 
 - (void)setTargetLayer:(CAMetalLayer *)newLayer {
     os_unfair_lock_lock(&lock);
+    if (layer == newLayer) {
+        os_unfair_lock_unlock(&lock);
+        return;
+    }
     layer = newLayer;
     lastHash = 0;
     lastDrawableSize = CGSizeZero;
-    if (layer && device) {
+    if (layer && pipeline) {
         dispatch_block_t cfg = ^{
             newLayer.device = self->device;
             newLayer.pixelFormat = MTLPixelFormatBGRA8Unorm;
@@ -91,7 +106,7 @@ static NSString *const kFbShaderSource =
         else dispatch_async(dispatch_get_main_queue(), cfg);
 
         if (!timer) {
-            dispatch_queue_t q = dispatch_queue_create("me.ammaar.windowsios.fbmetal", DISPATCH_QUEUE_SERIAL);
+            dispatch_queue_t q = dispatch_queue_create("windowsios.fbmetal", DISPATCH_QUEUE_SERIAL);
             timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
             dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, NSEC_PER_SEC / 60, 2 * NSEC_PER_MSEC);
             __weak HvFbMetalPresenter *weakSelf = self;
@@ -111,93 +126,165 @@ static uint64_t quick_frame_hash(const uint8_t *px, uint32_t w, uint32_t h, uint
     uint64_t hash = ((uint64_t)w << 32) ^ h ^ stride;
     uint32_t step_y = h > 128 ? h / 128 : 1;
     for (uint32_t y = 0; y < h; y += step_y) {
-        const uint64_t *row = (const uint64_t *)(px + (size_t)y * stride);
-        uint32_t qwords = (w * 4) / 8;
-        uint32_t step_x = qwords > 64 ? qwords / 64 : 1;
-        for (uint32_t x = 0; x < qwords; x += step_x) {
-            hash = (hash ^ row[x]) * 0x9e3779b97f4a7c15ull;
+        const uint8_t *row = px + (size_t)y * stride;
+        uint32_t step_x = w > 64 ? w / 64 : 1;
+        for (uint32_t x = 0; x < w; x += step_x) {
+            uint32_t pixel;
+            memcpy(&pixel, row + x * 4, sizeof pixel);
+            hash = (hash ^ pixel) * 0x9e3779b97f4a7c15ull;
         }
     }
     return hash ? hash : 1;
 }
 
+- (id<MTLTexture>)drawTextureWithSize:(CGSize)drawableSize
+                                 hash:(uint64_t *)hash
+                               cursor:(uint8_t *)cursorPixels
+                             position:(int32_t *)position
+                            hasCursor:(BOOL *)hasCursor {
+    uint32_t w = 0, h = 0, stride = 0;
+    MTLPixelFormat format = MTLPixelFormatBGRA8Unorm;
+    const uint8_t *pixels = NULL;
+    int gpuFrame = 0;
+    if (fb->gpu) {
+        WinRamfb frame;
+        hv_dev_lock(fb->m);
+        gpuFrame = hv_virtio_gpu_frame_info(fb->gpu, &frame);
+        id<MTLTexture> gpuTexture = nil;
+        if (gpuFrame == 1) {
+            *hasCursor = hv_virtio_gpu_cursor(fb->gpu, cursorPixels, 64 * 64 * 4, position);
+            gpuTexture = (__bridge id<MTLTexture>)hv_virtio_gpu_metal_texture(fb->gpu, &frame);
+            if (!gpuTexture) {
+                w = frame.width;
+                h = frame.height;
+                stride = w * 4;
+                size_t size = (size_t)stride * h;
+                if (scanoutCopy.length != size) {
+                    scanoutCopy = [NSMutableData dataWithLength:size];
+                }
+                if (hv_virtio_gpu_frame_blit(fb->gpu, &frame, scanoutCopy.mutableBytes, size, stride)) {
+                    pixels = scanoutCopy.bytes;
+                    if (frame.fourcc == WIN_RAMFB_XBGR) format = MTLPixelFormatRGBA8Unorm;
+                }
+            }
+        }
+        hv_dev_unlock(fb->m);
+        if (gpuTexture) return gpuTexture;
+        if (gpuFrame != 0 && !pixels) return nil;
+    }
+    if (gpuFrame == 0) {
+        if (hv_fb_display_get_frame(fb, &pixels, &w, &h, &stride) != 0) return nil;
+        *hash = quick_frame_hash(pixels, w, h, stride);
+        if (*hash == lastHash && CGSizeEqualToSize(drawableSize, lastDrawableSize)) return nil;
+    }
+
+    if (texture.width != w || texture.height != h || texture.pixelFormat != format) {
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+                                                                                      width:w
+                                                                                     height:h
+                                                                                  mipmapped:NO];
+        desc.storageMode = MTLStorageModeShared;
+        desc.usage = MTLTextureUsageShaderRead;
+        texture = [device newTextureWithDescriptor:desc];
+    }
+    [texture replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:pixels bytesPerRow:stride];
+    return texture;
+}
+
+- (BOOL)submitFrame {
+    os_unfair_lock_lock(&lock);
+    CAMetalLayer *curLayer = layer;
+    CGSize dsize = curLayer ? curLayer.drawableSize : CGSizeZero;
+    if (dsize.width < 4 || dsize.height < 4 || !queue) {
+        os_unfair_lock_unlock(&lock);
+        return NO;
+    }
+    uint64_t hash = 0;
+    uint8_t cursorPixels[64 * 64 * 4];
+    int32_t position[4];
+    BOOL hasCursor = NO;
+    id<MTLTexture> frame = [self drawTextureWithSize:dsize hash:&hash cursor:cursorPixels
+                                           position:position hasCursor:&hasCursor];
+    os_unfair_lock_unlock(&lock);
+    if (!frame) return NO;
+
+    id<CAMetalDrawable> drawable = [curLayer nextDrawable];
+    if (!drawable) return NO;
+    os_unfair_lock_lock(&lock);
+    if (curLayer != layer) {
+        os_unfair_lock_unlock(&lock);
+        return NO;
+    }
+
+    float dstAspect = (float)drawable.texture.width / (float)drawable.texture.height;
+    float srcAspect = (float)frame.width / (float)frame.height;
+    float transform[4] = {fminf(1, srcAspect / dstAspect), fminf(1, dstAspect / srcAspect), 0, 0};
+
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = drawable.texture;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+    if (!enc) {
+        os_unfair_lock_unlock(&lock);
+        return NO;
+    }
+    uint32_t useAlpha = 0;
+    [enc setRenderPipelineState:pipeline];
+    [enc setVertexBytes:transform length:sizeof(transform) atIndex:0];
+    [enc setFragmentBytes:&useAlpha length:sizeof(useAlpha) atIndex:0];
+    [enc setFragmentTexture:frame atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+
+    if (hasCursor && !cursorTexture) {
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:64 height:64 mipmapped:NO];
+        desc.storageMode = MTLStorageModeShared;
+        desc.usage = MTLTextureUsageShaderRead;
+        cursorTexture = [device newTextureWithDescriptor:desc];
+    }
+    if (hasCursor && cursorTexture) {
+        [cursorTexture replaceRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0
+                           withBytes:cursorPixels bytesPerRow:64 * 4];
+        float x = (float)position[0] - (float)position[2] + 32;
+        float y = (float)position[1] - (float)position[3] + 32;
+        float cursorTransform[4] = {
+            transform[0] * 64 / frame.width, transform[1] * 64 / frame.height,
+            transform[0] * (2 * x / frame.width - 1),
+            transform[1] * (1 - 2 * y / frame.height),
+        };
+        NSUInteger left = (NSUInteger)((1 - transform[0]) * drawable.texture.width / 2);
+        NSUInteger top = (NSUInteger)((1 - transform[1]) * drawable.texture.height / 2);
+        [enc setScissorRect:(MTLScissorRect){left, top, drawable.texture.width - left * 2,
+                                                     drawable.texture.height - top * 2}];
+        useAlpha = 1;
+        [enc setVertexBytes:cursorTransform length:sizeof(cursorTransform) atIndex:0];
+        [enc setFragmentBytes:&useAlpha length:sizeof(useAlpha) atIndex:0];
+        [enc setFragmentTexture:cursorTexture atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    }
+
+    [enc endEncoding];
+    [cb presentDrawable:drawable];
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> finished) {
+        if (finished.status == MTLCommandBufferStatusCompleted) {
+            atomic_fetch_add_explicit(&self->framesPresented, 1, memory_order_relaxed);
+        }
+        dispatch_semaphore_signal(self->frameSlot);
+    }];
+    [cb commit];
+    lastHash = hash;
+    lastDrawableSize = dsize;
+    os_unfair_lock_unlock(&lock);
+    return YES;
+}
+
 - (void)tick {
     @autoreleasepool {
-        const uint8_t *px = NULL;
-        uint32_t w = 0, h = 0, stride = 0;
-        if (hv_fb_display_get_frame(fb, &px, &w, &h, &stride) != 0) return;
-
-        os_unfair_lock_lock(&lock);
-        CAMetalLayer *curLayer = layer;
-        if (!curLayer || !device || !pipeline || !queue) {
-            os_unfair_lock_unlock(&lock);
-            return;
-        }
-
-        CGSize dsize = curLayer.drawableSize;
-        if (dsize.width < 4 || dsize.height < 4) {
-            os_unfair_lock_unlock(&lock);
-            return;
-        }
-
-        uint64_t hval = quick_frame_hash(px, w, h, stride);
-        BOOL sizeChanged = !CGSizeEqualToSize(dsize, lastDrawableSize);
-        if (hval == lastHash && !sizeChanged && texW == w && texH == h) {
-            os_unfair_lock_unlock(&lock);
-            return;
-        }
-
-        if (!texture || texW != w || texH != h) {
-            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                                                          width:w
-                                                                                         height:h
-                                                                                      mipmapped:NO];
-            td.usage = MTLTextureUsageShaderRead;
-            texture = [device newTextureWithDescriptor:td];
-            texW = w;
-            texH = h;
-        }
-
-        [texture replaceRegion:MTLRegionMake2D(0, 0, w, h)
-                   mipmapLevel:0
-                     withBytes:px
-                   bytesPerRow:stride];
-
-        id<CAMetalDrawable> drawable = [curLayer nextDrawable];
-        if (!drawable) {
-            os_unfair_lock_unlock(&lock);
-            return;
-        }
-
-        float dstAspect = (float)(dsize.width / dsize.height);
-        float srcAspect = (float)w / (float)h;
-        float scale[2] = {1.0f, 1.0f};
-        if (dstAspect > srcAspect) {
-            scale[0] = srcAspect / dstAspect;
-        } else {
-            scale[1] = dstAspect / srcAspect;
-        }
-
-        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
-        rp.colorAttachments[0].texture = drawable.texture;
-        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
-        rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
-        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-
-        id<MTLCommandBuffer> cb = [queue commandBuffer];
-        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
-        [enc setRenderPipelineState:pipeline];
-        [enc setVertexBytes:scale length:sizeof(scale) atIndex:0];
-        [enc setFragmentTexture:texture atIndex:0];
-        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
-        [enc endEncoding];
-        [cb presentDrawable:drawable];
-        [cb commit];
-
-        lastHash = hval;
-        lastDrawableSize = dsize;
-        atomic_fetch_add_explicit(&framesPresented, 1, memory_order_relaxed);
-        os_unfair_lock_unlock(&lock);
+        if (dispatch_semaphore_wait(frameSlot, DISPATCH_TIME_NOW) != 0) return;
+        if (![self submitFrame]) dispatch_semaphore_signal(frameSlot);
     }
 }
 
@@ -216,9 +303,19 @@ static HvFbMetalPresenter *ensure_presenter(HvFbDisplay *fb) {
 }
 
 void hv_fb_metal_set_layer(HvFbDisplay *fb, void *ca_metal_layer) {
+    if (!fb || (!ca_metal_layer && !fb->metal)) return;
     HvFbMetalPresenter *p = ensure_presenter(fb);
     if (!p) return;
     [p setTargetLayer:(__bridge CAMetalLayer *)ca_metal_layer];
+}
+
+void hv_fb_metal_stop(HvFbDisplay *fb) {
+    if (!fb) return;
+    pthread_mutex_lock(&fb->mu);
+    HvFbMetalPresenter *p = (__bridge_transfer HvFbMetalPresenter *)fb->metal;
+    fb->metal = NULL;
+    pthread_mutex_unlock(&fb->mu);
+    [p setTargetLayer:nil];
 }
 
 uint64_t hv_fb_metal_frames(HvFbDisplay *fb) {
@@ -227,27 +324,69 @@ uint64_t hv_fb_metal_frames(HvFbDisplay *fb) {
     return atomic_load_explicit(&p->framesPresented, memory_order_relaxed);
 }
 
+static void release_screenshot(void *info, const void *data, size_t size) {
+    (void)info;
+    (void)size;
+    free((void *)data);
+}
+
 int hv_fb_save_png(HvFbDisplay *fb, const char *path) {
     if (!fb || !path) return -1;
     const uint8_t *px = NULL;
     uint32_t w = 0, h = 0, stride = 0;
-    if (hv_fb_display_get_frame(fb, &px, &w, &h, &stride) != 0) return -1;
-
     @autoreleasepool {
-        size_t total = (size_t)stride * h;
-        uint8_t *copy = malloc(total);
+        uint8_t *copy = NULL;
+        int gpuFrame = 0;
+        BOOL rgb = NO;
+        if (fb->gpu) {
+            WinRamfb scanout;
+            hv_dev_lock(fb->m);
+            gpuFrame = hv_virtio_gpu_frame_info(fb->gpu, &scanout);
+            if (gpuFrame == 1) {
+                w = scanout.width;
+                h = scanout.height;
+                size_t rowBytes = (size_t)w * 4;
+                copy = malloc(rowBytes * h);
+                rgb = scanout.fourcc == WIN_RAMFB_XBGR;
+                id<MTLTexture> imported = (__bridge id<MTLTexture>)hv_virtio_gpu_metal_texture(fb->gpu, &scanout);
+                if (copy && imported) {
+                    [imported getBytes:copy bytesPerRow:rowBytes region:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+                } else if (copy && !hv_virtio_gpu_frame_blit(fb->gpu, &scanout, copy, rowBytes * h, rowBytes)) {
+                    free(copy);
+                    copy = NULL;
+                }
+            }
+            hv_dev_unlock(fb->m);
+        }
+        if (gpuFrame == 0) {
+            if (hv_fb_display_get_frame(fb, &px, &w, &h, &stride) != 0) return -1;
+            size_t rowBytes = (size_t)w * 4;
+            copy = malloc(rowBytes * h);
+            if (copy) {
+                for (uint32_t y = 0; y < h; y++) {
+                    memcpy(copy + y * rowBytes, px + (size_t)y * stride, rowBytes);
+                }
+            }
+        }
         if (!copy) return -1;
-        memcpy(copy, px, total);
-        /* Ensure alpha byte is 0xff (XRGB8888 leaves X=0x00) */
-        for (uint32_t y = 0; y < h; y++) {
-            uint8_t *row = copy + (size_t)y * stride;
-            for (uint32_t x = 0; x < w; x++) row[x * 4 + 3] = 0xff;
+        size_t rowBytes = (size_t)w * 4;
+        size_t total = rowBytes * h;
+        for (size_t offset = 0; rgb && offset < total; offset += 4) {
+            uint8_t red = copy[offset];
+            copy[offset] = copy[offset + 2];
+            copy[offset + 2] = red;
         }
 
         CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-        CGDataProviderRef prov = CGDataProviderCreateWithData(NULL, copy, total, NULL);
+        CGDataProviderRef prov = CGDataProviderCreateWithData(NULL, copy, total, release_screenshot);
+        if (!prov || !cs) {
+            if (prov) CGDataProviderRelease(prov);
+            else free(copy);
+            if (cs) CGColorSpaceRelease(cs);
+            return -1;
+        }
         CGBitmapInfo bmi = kCGBitmapByteOrder32Little | (CGBitmapInfo)kCGImageAlphaNoneSkipFirst;
-        CGImageRef img = CGImageCreate(w, h, 8, 32, stride, cs, bmi, prov, NULL, false, kCGRenderingIntentDefault);
+        CGImageRef img = CGImageCreate(w, h, 8, 32, rowBytes, cs, bmi, prov, NULL, false, kCGRenderingIntentDefault);
         int rc = -1;
         if (img) {
             NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]];
@@ -261,7 +400,6 @@ int hv_fb_save_png(HvFbDisplay *fb, const char *path) {
         }
         CGDataProviderRelease(prov);
         CGColorSpaceRelease(cs);
-        free(copy);
         return rc;
     }
 }

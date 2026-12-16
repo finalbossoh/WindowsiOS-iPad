@@ -1,6 +1,6 @@
 CC = clang
-CFLAGS = -std=c11 -Wall -Wextra -O2 -g -Icore -Ihost -Idevices
-OBJCFLAGS = -fobjc-arc -Wall -Wextra -O2 -g -Icore -Ihost -Idevices
+CFLAGS = -std=c11 -Wall -Wextra -O2 -g -Icore -Ihost -Idevices -Iwindows
+OBJCFLAGS = -fobjc-arc -Wall -Wextra -O2 -g -Icore -Ihost -Idevices -Iwindows
 B = build
 
 SLIRP_CFLAGS = $(shell PATH=/opt/homebrew/bin:$$PATH pkg-config --cflags slirp)
@@ -11,10 +11,11 @@ CORE = $(B)/classify.o $(B)/operands.o $(B)/translate.o $(B)/dispatch.o $(B)/mmu
 HOST = $(B)/jit_region.o $(B)/enter.o $(B)/disk.o
 ENGINE = $(CORE) $(HOST)
 
-DEV = $(B)/acpi.o $(B)/fb_display.o $(B)/fb_metal.o $(B)/fdt.o $(B)/fw_cfg.o $(B)/gicv3.o $(B)/hda.o \
+DEV = $(B)/acpi.o $(B)/fb_display.o $(B)/fb_metal.o $(B)/fdt.o $(B)/fw_cfg.o $(B)/gicv3.o $(B)/gpu_metal.o $(B)/hda.o \
       $(B)/nvme.o $(B)/pcie.o $(B)/pflash.o $(B)/pl011.o $(B)/pl031.o $(B)/pl061.o $(B)/timer.o \
-      $(B)/virtio.o $(B)/virtio_blk.o $(B)/virtio_input.o $(B)/virtio_net.o $(B)/virtio_snd.o \
+      $(B)/virtio.o $(B)/virtio_blk.o $(B)/virtio_gpu.o $(B)/virtio_input.o $(B)/virtio_net.o $(B)/virtio_snd.o \
       $(B)/winvirt.o $(B)/xhci.o
+WINDOWS = $(B)/framebuffer.o $(B)/gpu_backend.o $(B)/ram_backing.o
 
 VM_HOST = $(B)/winvm.o $(B)/net_slirp.o $(B)/share.o $(B)/audio_mac.o $(B)/hvsparse.o
 
@@ -32,21 +33,24 @@ $(B)/mmu.o: core/mmu.c core/*.h host/*.h | $(B)
 	$(CC) $(CFLAGS) -mgeneral-regs-only -c $< -o $@
 $(B)/net_slirp.o: host/net_slirp.c host/*.h core/*.h devices/*.h | $(B)
 	$(CC) $(CFLAGS) $(SLIRP_CFLAGS) -c $< -o $@
-$(B)/fb_metal.o: devices/fb_metal.m devices/*.h core/*.h host/*.h | $(B)
+$(B)/%.o: devices/%.m devices/*.h core/*.h host/*.h windows/*.h | $(B)
 	$(CC) $(OBJCFLAGS) -c $< -o $@
 $(B)/main_mac.o: host/main_mac.m host/*.h core/*.h devices/*.h | $(B)
 	$(CC) $(OBJCFLAGS) -c $< -o $@
 $(B)/%.o: core/%.c core/*.h host/*.h | $(B)
 	$(CC) $(CFLAGS) -c $< -o $@
-$(B)/%.o: host/%.c host/*.h core/*.h devices/*.h | $(B)
+$(B)/%.o: host/%.c host/*.h core/*.h devices/*.h windows/*.h | $(B)
 	$(CC) $(CFLAGS) -c $< -o $@
 $(B)/%.o: host/%.S | $(B)
 	$(CC) -c $< -o $@
-$(B)/%.o: devices/%.c devices/*.h core/*.h host/*.h | $(B)
+$(B)/%.o: devices/%.c devices/*.h core/*.h host/*.h windows/*.h | $(B)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(B)/winvm: $(B)/main_mac.o $(ENGINE) $(DEV) $(VM_HOST)
-	$(CC) $(B)/main_mac.o $(ENGINE) $(DEV) $(VM_HOST) $(SLIRP_LIBS) $(MAC_FRAMEWORKS) -o $@
+$(B)/%.o: windows/%.c windows/*.h third_party/neptune/*.h | $(B)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(B)/winvm: $(B)/main_mac.o $(ENGINE) $(DEV) $(VM_HOST) $(WINDOWS)
+	$(CC) $^ $(SLIRP_LIBS) $(MAC_FRAMEWORKS) -o $@
 
 $(B)/test_classify: tests/test_classify.c tests/classify_cases.s $(B)/classify.o
 	$(CC) $(CFLAGS) $^ -o $@
@@ -66,6 +70,18 @@ $(B)/test_%: tests/test_%.c tests/%_programs.S tests/harness.S tests/harness.h $
 test-core: $(CORE_TESTS)
 	@ulimit -s 65520; for t in $(CORE_TESTS); do echo "== $$t"; $$t || exit 1; done
 
+GPU_TEST_SRC = tests/test_windows_gpu.c devices/virtio_gpu.c devices/virtio.c devices/pcie.c windows/framebuffer.c
+
+$(B)/test_windows_gpu: $(GPU_TEST_SRC) devices/*.h core/*.h windows/*.h | $(B)
+	$(CC) $(CFLAGS) -std=gnu11 -pthread $(GPU_TEST_SRC) -o $@
+
+$(B)/test_windows_ram_mapping: tests/test_windows_ram_mapping.c windows/ram_backing.c windows/ram_backing.h | $(B)
+	$(CC) $(CFLAGS) -std=gnu11 tests/test_windows_ram_mapping.c -o $@
+
+test-ipad: $(B)/test_windows_gpu $(B)/test_windows_ram_mapping
+	$(B)/test_windows_gpu
+	$(B)/test_windows_ram_mapping
+
 $(B):
 	mkdir -p $(B)
 
@@ -73,23 +89,24 @@ $(B):
 IOS_SDK = $(shell xcrun --sdk iphoneos --show-sdk-path)
 IOS_CC = xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0 -isysroot $(IOS_SDK)
 IOS_SLIRP_INC ?= ios/deps/include/slirp
-IOS_CFLAGS = -std=c11 -Wall -Wextra -O2 -g -Icore -Ihost -Idevices -I$(IOS_SLIRP_INC)
-IOS_OBJCFLAGS = -fobjc-arc -Wall -Wextra -O2 -g -Icore -Ihost -Idevices
+IOS_CFLAGS = -std=c11 -Wall -Wextra -O2 -g -Icore -Ihost -Idevices -Iwindows -I$(IOS_SLIRP_INC)
+IOS_OBJCFLAGS = -fobjc-arc -Wall -Wextra -O2 -g -Icore -Ihost -Idevices -Iwindows
 IB = build/ios
 
 IOS_C_SRC = $(wildcard core/*.c) \
             host/jit_region.c host/disk.c host/winvm.c host/net_slirp.c host/share.c \
             host/audio_mac.c host/hvsparse.c host/prof_ios.c \
-            $(wildcard devices/*.c)
-IOS_OBJ = $(patsubst %.c,$(IB)/%.o,$(IOS_C_SRC)) $(IB)/host/enter.o $(IB)/devices/fb_metal.o
+            $(wildcard devices/*.c windows/*.c)
+IOS_OBJ = $(patsubst %.c,$(IB)/%.o,$(IOS_C_SRC)) $(IB)/host/enter.o \
+          $(IB)/devices/fb_metal.o $(IB)/devices/gpu_metal.o
 
 $(IB)/core/mmu.o: core/mmu.c core/*.h host/*.h devices/*.h
 	@mkdir -p $(dir $@)
 	$(IOS_CC) $(IOS_CFLAGS) -mgeneral-regs-only -c $< -o $@
-$(IB)/%.o: %.c core/*.h host/*.h devices/*.h
+$(IB)/%.o: %.c core/*.h host/*.h devices/*.h windows/*.h third_party/neptune/*.h
 	@mkdir -p $(dir $@)
 	$(IOS_CC) $(IOS_CFLAGS) -c $< -o $@
-$(IB)/devices/fb_metal.o: devices/fb_metal.m devices/*.h core/*.h host/*.h
+$(IB)/devices/%.o: devices/%.m devices/*.h core/*.h host/*.h windows/*.h
 	@mkdir -p $(dir $@)
 	$(IOS_CC) $(IOS_OBJCFLAGS) -c $< -o $@
 $(IB)/host/enter.o: host/enter.S
@@ -104,4 +121,4 @@ ios-lib: $(IB)/libwinvm.a
 clean:
 	rm -rf $(B)
 
-.PHONY: all test-core ios-lib clean
+.PHONY: all test-core test-ipad ios-lib clean

@@ -12,6 +12,10 @@
 
 </div>
 
+## iPad 포크
+
+이 포크에서는 iPad에서 게스트 RAM 4GiB를 할당하고, 필요할 때 앱 전용 임시 파일을 RAM에 매핑합니다. Windows 11 ARM64의 실험적 Direct3D 11 경로는 VirtIO GPU, Neptune 및 DXMT를 거쳐 iPad의 Metal에서 실행하도록 연결했습니다. [iPad 빌드, 드라이버 설치 및 확인](docs/ipad-metal-storage.md)
+
 ---
 
 ## Visual Showcase

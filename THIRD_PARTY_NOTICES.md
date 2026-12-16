@@ -18,6 +18,9 @@ This project stands on the shoulders of extraordinary open-source systems engine
 | **GLib / libintl / libffi / PCRE2** | GNOME GLib (`2.83.0`), `proxy-libintl`, `libffi` (`3.5.0`), `PCRE2` | `LGPL-2.1-or-later` / `MIT` / `BSD-3-Clause` | Transitive build-time static libraries required by `libslirp` on `arm64-apple-ios` (`scripts/build_ios_deps.sh`, staged into ignored `ios/deps/`) |
 | **TianoCore EDK2 (`ArmVirtQemu`)** | [`tianocore/edk2`](https://github.com/tianocore/edk2) (TianoCore / Intel / Linaro / Arm contributors) | `BSD-2-Clause-Patent` | `AARCH64` UEFI firmware image (`QEMU_EFI.fd` -> `work/code.fd` + `work/vars.fd`). **Not bundled in this repository**; fetched at provisioning time |
 | **Red Hat `virtio-win` (`NetKVM`)** | [`virtio-win/kvm-guest-drivers-windows`](https://github.com/virtio-win/kvm-guest-drivers-windows) (Red Hat, Inc. & contributors) | `BSD-3-Clause` / `GPL-2.0` | WHQL-signed Windows 11 ARM64 VirtIO Ethernet miniport driver (`NetKVM` `w11/ARM64`). **Not bundled in this repository**; fetched & injected at provisioning time |
+| **HengeWindows** | [`jsuooo/HengeWindows`](https://github.com/jsuooo/HengeWindows) | `GPL-2.0-or-later` | VirtIO GPU transport, RAM backing, and Direct3D diagnostics adapted for the WindowsiOS iPad build |
+| **Neptune, DXMT, ANGLE, libepoxy, Vulkan Loader** | [UTM v5.0.9-2 sources](https://github.com/utmapp/UTM/blob/v5.0.9-2/patches/sources) | License texts accompany the iOS frameworks | The preparation script extracts the pinned runtime and upstream license texts from the official UTM release |
+| **VirtIO 3D WDDM driver** | [`utmapp/viogpu-wddm` v0.6](https://github.com/utmapp/viogpu-wddm/releases/tag/v0.6) | Upstream driver license | Signed ARM64X guest driver fetched at build time for the optional driver ISO |
 
 ---
 

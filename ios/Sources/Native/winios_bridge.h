@@ -7,6 +7,12 @@ NS_ASSUME_NONNULL_BEGIN
 
 typedef void (^WinIOSStateCallback)(void);
 
+typedef NS_ENUM(NSInteger, WinIOSGuestMemoryMode) {
+    WinIOSGuestMemoryModeAutomatic,
+    WinIOSGuestMemoryModePhysical,
+    WinIOSGuestMemoryModeStorage,
+};
+
 @interface WinIOSBridge : NSObject
 
 @property (class, nonatomic, readonly) WinIOSBridge *shared;
@@ -26,6 +32,9 @@ typedef void (^WinIOSStateCallback)(void);
 @property (nonatomic, readonly) BOOL usbTabletReady;
 @property (nonatomic, readonly) uint64_t usbEventsDelivered;
 @property (nonatomic, assign) BOOL useSafariForGuestLinks;
+@property (nonatomic, assign) WinIOSGuestMemoryMode guestMemoryMode;
+@property (nonatomic, assign) BOOL direct3DEnabled;
+@property (nonatomic, readonly) BOOL direct3DRuntimeInstalled;
 @property (nonatomic, copy, nullable) WinIOSStateCallback onStateChanged;
 
 - (nullable NSString *)takeGuestOpenURL;
@@ -38,6 +47,7 @@ typedef void (^WinIOSStateCallback)(void);
 - (BOOL)needsSparseUnpack;
 - (void)prepareAndStartWithLayer:(nullable CAMetalLayer *)layer;
 - (void)bindMetalLayer:(nullable CAMetalLayer *)layer;
+- (void)unbindMetalLayer:(CAMetalLayer *)layer;
 
 - (void)updateScreenSize:(CGSize)size scale:(CGFloat)scale;
 - (void)updateHingeStatus:(NSInteger)status angleDegrees:(double)angleDegrees;

@@ -13,6 +13,8 @@
 #include <sys/stat.h>
 
 static WinIOSBridge *s_shared_bridge = nil;
+static NSString *const kGuestMemoryMode = @"winios.guestMemoryMode";
+static NSString *const kDirect3DEnabled = @"winios.direct3DEnabled";
 
 @interface WinIOSBridge () {
     BOOL _vmRunning;
@@ -43,10 +45,12 @@ static WinIOSBridge *s_shared_bridge = nil;
 @end
 
 static void vm_exit_trampoline(int reason) {
-    NSString *r = [NSString stringWithUTF8String:hv_winvm_reason_name(reason)];
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [s_shared_bridge handleVMExitWithReason:r];
-    });
+    @autoreleasepool {
+        NSString *r = [NSString stringWithUTF8String:hv_winvm_reason_name(reason)];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [s_shared_bridge handleVMExitWithReason:r];
+        });
+    }
 }
 
 typedef struct UnpackCtx {
@@ -93,6 +97,7 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         [nc addObserver:self selector:@selector(onAppBackgroundOrTerminate:) name:UIApplicationDidEnterBackgroundNotification object:nil];
         [nc addObserver:self selector:@selector(onAppBackgroundOrTerminate:) name:UIApplicationWillTerminateNotification object:nil];
         [nc addObserver:self selector:@selector(onAudioInterruption:) name:AVAudioSessionInterruptionNotification object:nil];
+        [nc addObserver:self selector:@selector(onMemoryWarning:) name:UIApplicationDidReceiveMemoryWarningNotification object:nil];
     }
     return self;
 }
@@ -175,7 +180,8 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
 }
 
 - (BOOL)tryAcquireJIT:(BOOL)detachAfter {
-    BOOL ok = winios_jit_acquire(WINIOS_JIT_DEFAULT_BYTES, detachAfter);
+    BOOL isPad = UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad;
+    BOOL ok = winios_jit_acquire(WINIOS_JIT_DEFAULT_BYTES, detachAfter, !isPad);
     dispatch_async(_diagQueue, ^{
         [self writeDiagnosticsSnapshot];
     });
@@ -306,6 +312,42 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     }
 }
 
+- (void)unbindMetalLayer:(CAMetalLayer *)layer {
+    if (_pendingLayer == layer) [self bindMetalLayer:nil];
+}
+
+- (void)onMemoryWarning:(NSNotification *)notification {
+    (void)notification;
+    hv_winvm_memory_pressure();
+}
+
+- (WinIOSGuestMemoryMode)guestMemoryMode {
+    NSInteger mode = [[NSUserDefaults standardUserDefaults] integerForKey:kGuestMemoryMode];
+    if (mode == WinIOSGuestMemoryModePhysical || mode == WinIOSGuestMemoryModeStorage) {
+        return (WinIOSGuestMemoryMode)mode;
+    }
+    return WinIOSGuestMemoryModeAutomatic;
+}
+
+- (void)setGuestMemoryMode:(WinIOSGuestMemoryMode)mode {
+    [[NSUserDefaults standardUserDefaults] setInteger:mode forKey:kGuestMemoryMode];
+}
+
+- (BOOL)direct3DEnabled {
+    NSNumber *value = [[NSUserDefaults standardUserDefaults] objectForKey:kDirect3DEnabled];
+    return value ? value.boolValue : YES;
+}
+
+- (void)setDirect3DEnabled:(BOOL)enabled {
+    [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kDirect3DEnabled];
+}
+
+- (BOOL)direct3DRuntimeInstalled {
+    NSString *frameworks = NSBundle.mainBundle.privateFrameworksPath;
+    return frameworks && [[NSFileManager defaultManager] fileExistsAtPath:
+        [frameworks stringByAppendingPathComponent:@"virglrenderer.1.framework/virglrenderer.1"]];
+}
+
 - (void)prepareAndStartWithLayer:(nullable CAMetalLayer *)layer {
     if (layer) _pendingLayer = layer;
     if (_vmRunning || _unpacking) return;
@@ -377,17 +419,23 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         return;
     }
 
-    NSString *ramBacking = [NSTemporaryDirectory() stringByAppendingPathComponent:@"win11_guest_ram.bin"];
-    setenv("HV_RAM_FILE", ramBacking.fileSystemRepresentation, 1);
-
+    BOOL isPad = UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad;
+    uint64_t available = winios_available_memory_bytes();
     uint64_t preallocBytes = 0;
-    void *preallocRam = winios_jit_guest_ram(&preallocBytes);
-    uint64_t ramMB = 3072;
-    if (preallocRam && preallocBytes >= (1024ull << 20)) {
-        ramMB = preallocBytes >> 20;
+    void *preallocRam = NULL;
+    uint64_t ramMB = 4096;
+    int ramMode = WIN_RAM_AUTO;
+    if (isPad) {
+        if (self.guestMemoryMode == WinIOSGuestMemoryModePhysical) ramMode = WIN_RAM_PHYSICAL;
+        if (self.guestMemoryMode == WinIOSGuestMemoryModeStorage) ramMode = WIN_RAM_FILE;
     } else {
-        uint64_t availMB = [self availableMemoryMB];
-        if (availMB >= 5000) ramMB = 4096;
+        NSString *ramBacking = [NSTemporaryDirectory() stringByAppendingPathComponent:@"win11_guest_ram.bin"];
+        setenv("HV_RAM_FILE", ramBacking.fileSystemRepresentation, 1);
+        preallocRam = winios_jit_guest_ram(&preallocBytes);
+        uint64_t availMB = available >> 20;
+        ramMB = 3072;
+        if (preallocRam && preallocBytes >= (1024ull << 20)) ramMB = preallocBytes >> 20;
+        else if (availMB >= 5000) ramMB = 4096;
         else if (availMB >= 4200) ramMB = 3584;
         else if (availMB < 3400 && availMB > 1800) ramMB = (availMB - 768) & ~127ull;
         else if (availMB <= 1800) ramMB = 2048;
@@ -398,11 +446,12 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     /* Keep AF_UNIX sun_path well under Darwin's 104-byte limit (~82 bytes vs 106 bytes) */
     NSString *rawTmp = [NSTemporaryDirectory() stringByReplacingOccurrencesOfString:@"/private/var/" withString:@"/var/"];
     NSString *shareSock = [rawTmp stringByAppendingPathComponent:@"s"];
-    unlink(shareSock.fileSystemRepresentation);
-
     NSString *codePath = [dir stringByAppendingPathComponent:@"code.fd"];
     NSString *varsPath = [dir stringByAppendingPathComponent:@"vars.fd"];
     NSString *diskPath = [dir stringByAppendingPathComponent:@"windows11.img"];
+    NSString *ramDirectory = isPad ? NSTemporaryDirectory() : nil;
+    NSString *frameworks = self.direct3DEnabled && self.direct3DRuntimeInstalled ?
+        NSBundle.mainBundle.privateFrameworksPath : nil;
 
     _configuredRamMB = ramMB;
     _configuredCPUs = 4;
@@ -424,6 +473,10 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         .enable_sound = 1,
         .log = 0,
         .stats_interval = 0,
+        .ram_directory = ramDirectory.fileSystemRepresentation,
+        .available_mem_bytes = available,
+        .ram_mode = ramMode,
+        .gpu_frameworks = frameworks.fileSystemRepresentation,
     };
 
     char err[256] = {0};
@@ -445,7 +498,10 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     _lastMachTicks = mach_absolute_time();
     _lastWfiTicks = 0;
     _lastWfiIdlePct = 0.0;
-    _vmStatus = [NSString stringWithFormat:@"Running Windows 11 ARM64 (%d vCPUs, %llu MB RAM)", _configuredCPUs, _configuredRamMB];
+    NSString *ramSource = hv_winvm_uses_storage_ram() ? @"storage-backed RAM" : @"RAM";
+    NSString *graphics = hv_winvm_metal_gpu_ready() ? @"VirtIO GPU / DXMT" : @"Metal framebuffer";
+    _vmStatus = [NSString stringWithFormat:@"Windows 11 ARM64 · %d vCPUs · %llu MiB %@ · %@",
+                 _configuredCPUs, _configuredRamMB, ramSource, graphics];
     [[UIApplication sharedApplication] setIdleTimerDisabled:YES];
 
     hv_winvm_start(1, vm_exit_trampoline);

@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "winvirt.h"
+#include "ram_backing.h"
 
 typedef struct HvWinVmConfig {
     const char *code_fd;      /* 64 MB EDK2 UEFI firmware (read-only) */
@@ -24,6 +25,10 @@ typedef struct HvWinVmConfig {
     int enable_sound;
     int log;
     int stats_interval;
+    const char *ram_directory;   /* Enables managed RAM backing when set. */
+    uint64_t available_mem_bytes;
+    int ram_mode;                /* WIN_RAM_AUTO, WIN_RAM_PHYSICAL, or WIN_RAM_FILE. */
+    const char *gpu_frameworks;  /* Optional iOS Neptune/DXMT frameworks directory. */
 } HvWinVmConfig;
 
 int hv_winvm_create(const HvWinVmConfig *cfg, char *err, size_t errlen);
@@ -32,6 +37,9 @@ int hv_winvm_run_cpu0(void);
 void hv_winvm_stop(void);
 void hv_winvm_power_button(void);
 void hv_winvm_flush_disks(void);
+int hv_winvm_uses_storage_ram(void);
+void hv_winvm_memory_pressure(void);
+int hv_winvm_metal_gpu_ready(void);
 
 /* Display & screenshot hooks (any thread) */
 void hv_winvm_set_display_layer(void *ca_metal_layer);

@@ -68,12 +68,16 @@ targets:
           - $(PROJECT_DIR)/../core
           - $(PROJECT_DIR)/../host
           - $(PROJECT_DIR)/../devices
+          - $(PROJECT_DIR)/../windows
           - $(PROJECT_DIR)/deps/include
           - $(PROJECT_DIR)/Sources/Native
         LIBRARY_SEARCH_PATHS:
           - $(inherited)
           - $(PROJECT_DIR)/../build/ios
           - $(PROJECT_DIR)/deps/lib
+        LD_RUNPATH_SEARCH_PATHS:
+          - $(inherited)
+          - '@executable_path/Frameworks'
         OTHER_LDFLAGS:
           - $(inherited)
           - -lwinvm
@@ -93,3 +97,21 @@ targets:
       - sdk: CoreGraphics.framework
       - sdk: ImageIO.framework
       - sdk: UniformTypeIdentifiers.framework
+    postBuildScripts:
+      - name: Embed Metal graphics runtime
+        basedOnDependencyAnalysis: false
+        script: |
+          set -eu
+          source="$SRCROOT/deps/windows-directx"
+          test -f "$source/manifest.json" || exit 0
+          destination="$TARGET_BUILD_DIR/$FRAMEWORKS_FOLDER_PATH"
+          mkdir -p "$destination"
+          for name in virglrenderer.1 epoxy.0 vulkan.1 dxmt-native EGL GLESv2; do
+            framework="$name.framework"
+            test -s "$source/$framework/$name"
+            ditto "$source/$framework" "$destination/$framework"
+            if [ "${CODE_SIGNING_ALLOWED:-NO}" != NO ] && [ -n "${EXPANDED_CODE_SIGN_IDENTITY:-}" ]; then
+              codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" --timestamp=none "$destination/$framework"
+            fi
+          done
+          ditto "$source/legal" "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/DirectX-Licenses"

@@ -17,6 +17,7 @@
 
 #include "mmu.h"
 #include "timer.h"
+#include "virtio_gpu.h"
 
 extern kern_return_t mach_memory_entry_ownership(mach_port_t entry, task_t owner, int ledger_tag, int ledger_flags);
 
@@ -95,6 +96,7 @@ static uint64_t tick_locked(HvMachine *m, HvCpu *cpu) {
     if (cpu->index != 0) return deadline;
     hv_pl031_tick(b->rtc);
     if (b->poll) b->poll();
+    if (b->fb && b->fb->gpu) hv_virtio_gpu_poll_metal(b->fb->gpu);
     hv_xhci_poll(b->usb);
     if (b->hda) hv_hda_poll(b->hda);
     if (b->snd) hv_virtio_snd_poll(b->snd);
@@ -171,7 +173,7 @@ int hv_winvirt_create(HvWinVirt *b, HvMachine *m, HvCpu *cpu, int ncpus, uint64_
     }
 
     /* 4. Register Guest RAM at 0x40000000 */
-    hv_machine_add_ram(m, WINVIRT_RAM_PA, ram_size, b->ram, 0);
+    if (hv_machine_add_ram(m, WINVIRT_RAM_PA, ram_size, b->ram, 0) != 0) return -1;
 
     /* 5. Interrupt controller: GICv3 + GICv3 ITS (LPI MSI-X for NVMe, xHCI, VirtIO) */
     b->gic = hv_gicv3_create(m, WINVIRT_GIC_DIST_PA, WINVIRT_GIC_REDIST_PA);

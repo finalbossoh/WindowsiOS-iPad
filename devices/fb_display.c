@@ -39,7 +39,7 @@ static void on_ramfb_write(void *opaque, const uint8_t *data, uint32_t len) {
 
     if (width < 64 || width > 8192 || height < 64 || height > 8192) return;
     if (stride == 0) stride = width * 4;
-    if (stride < width * 2 || stride > 65536) return;
+    if (stride < width * 4 || stride > 65536) return;
 
     uint64_t total_bytes = (uint64_t)stride * (height - 1) + (uint64_t)width * 4;
     void *host_ptr = hv_phys_ptr(fb->m, addr, total_bytes);
@@ -65,6 +65,7 @@ static void on_ramfb_write(void *opaque, const uint8_t *data, uint32_t len) {
 
 HvFbDisplay *hv_fb_display_create(HvMachine *m, HvFwCfg *fw_cfg) {
     HvFbDisplay *fb = calloc(1, sizeof *fb);
+    if (!fb) return NULL;
     fb->m = m;
     pthread_mutex_init(&fb->mu, NULL);
     if (fw_cfg) {

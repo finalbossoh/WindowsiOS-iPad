@@ -24,7 +24,7 @@ typedef struct WinIosDualMapping {
 
 void winios_jit_install_trap_handler(void);
 bool winios_jit_is_debugger_attached(void);
-bool winios_jit_acquire(size_t bytes, bool detach_after);
+bool winios_jit_acquire(size_t bytes, bool detach_after, bool preallocate_ram);
 bool winios_jit_is_live(void);
 WinIosDualMapping winios_jit_mapping(void);
 void *winios_jit_guest_ram(uint64_t *out_bytes);

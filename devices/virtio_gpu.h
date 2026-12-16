@@ -1,0 +1,22 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+#ifndef HENGE_VIRTIO_GPU_H
+#define HENGE_VIRTIO_GPU_H
+#include "../windows/framebuffer.h"
+#include "../windows/gpu_backend.h"
+#include "virtio.h"
+#define HV_GPU_HOSTMEM_SIZE (UINT64_C(4) << 30)
+typedef struct HvVirtioGpu HvVirtioGpu;
+/* Takes ownership of backend on success. Call/poll/capture under dev_mu. */
+HvVirtioGpu *hv_virtio_gpu_create(HvMachine *, HvPcie *, WinGpuBackend *);
+void hv_virtio_gpu_poll(HvVirtioGpu *);
+void hv_virtio_gpu_reset(HvVirtioGpu *);
+void hv_virtio_gpu_destroy(HvVirtioGpu *);
+void hv_virtio_gpu_poll_metal(HvVirtioGpu *);
+void hv_virtio_gpu_destroy_metal(HvVirtioGpu *);
+int hv_virtio_gpu_frame_info(HvVirtioGpu *, WinRamfb *);
+int hv_virtio_gpu_frame_blit(HvVirtioGpu *, const WinRamfb *, void *, size_t, size_t);
+/* Borrowed until scanout changes or destruction; retain before unlocking. */
+void *hv_virtio_gpu_metal_texture(HvVirtioGpu *, const WinRamfb *);
+/* BGRA 64x64 cursor, and x/y/hot_x/hot_y in guest pixels. */
+int hv_virtio_gpu_cursor(HvVirtioGpu *, void *, size_t, int32_t position[4]);
+#endif

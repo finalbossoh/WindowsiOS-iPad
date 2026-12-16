@@ -80,6 +80,8 @@ final class MetalCanvasUIView: UIView, UIKeyInput {
         updateDrawableScale()
         if window != nil {
             WinIOSBridge.shared.bindMetalLayer(metalLayer)
+        } else {
+            WinIOSBridge.shared.unbindMetalLayer(metalLayer)
         }
     }
 

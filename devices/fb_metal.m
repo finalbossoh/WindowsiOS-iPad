@@ -196,7 +196,7 @@ static uint64_t quick_frame_hash(const uint8_t *px, uint32_t w, uint32_t h, uint
     int gpuFrame = 0;
     if (fb->gpu) {
         WinRamfb frame;
-        hv_dev_lock(fb->m);
+        if (!hv_dev_try_lock(fb->m)) return nil;
         gpuFrame = hv_virtio_gpu_frame_info(fb->gpu, &frame);
         id<MTLTexture> gpuTexture = nil;
         if (gpuFrame == 1) {
@@ -405,7 +405,7 @@ void *hv_fb_copy_image(HvFbDisplay *fb) {
         BOOL rgb = NO;
         if (fb->gpu) {
             WinRamfb scanout;
-            hv_dev_lock(fb->m);
+            if (!hv_dev_try_lock(fb->m)) return NULL;
             gpuFrame = hv_virtio_gpu_frame_info(fb->gpu, &scanout);
             if (gpuFrame == 1) {
                 w = scanout.width;
@@ -413,13 +413,9 @@ void *hv_fb_copy_image(HvFbDisplay *fb) {
                 size_t rowBytes = (size_t)w * 4;
                 copy = malloc(rowBytes * h);
                 rgb = scanout.fourcc == WIN_RAMFB_XBGR;
-                id<MTLTexture> imported = (__bridge id<MTLTexture>)hv_virtio_gpu_metal_texture(fb->gpu, &scanout);
-                if (copy && imported) {
-                    [imported getBytes:copy
-                          bytesPerRow:rowBytes
-                           fromRegion:MTLRegionMake2D(0, 0, w, h)
-                          mipmapLevel:0];
-                } else if (copy && !hv_virtio_gpu_frame_blit(fb->gpu, &scanout, copy, rowBytes * h, rowBytes)) {
+                // A renderer-owned texture may be private to the GPU. Diagnostics
+                // can capture CPU-backed scanouts without a synchronous Metal readback.
+                if (copy && !hv_virtio_gpu_frame_blit(fb->gpu, &scanout, copy, rowBytes * h, rowBytes)) {
                     free(copy);
                     copy = NULL;
                 }

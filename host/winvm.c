@@ -43,6 +43,7 @@ static os_unfair_lock display_lock = OS_UNFAIR_LOCK_INIT;
 static CFTypeRef display_layer;
 static int display_layer_set;
 static _Atomic(HvFbDisplay *) display_fb;
+static uint32_t display_width, display_height;
 
 static void (*exit_cb)(int reason);
 
@@ -138,15 +139,24 @@ int hv_winvm_display_size(uint32_t *w, uint32_t *h) {
     int result = -1;
     if (fb && fb->gpu) {
         WinRamfb frame;
-        hv_dev_lock(fb->m);
-        if (hv_virtio_gpu_frame_info(fb->gpu, &frame) == 1) {
-            fw = frame.width;
-            fh = frame.height;
+        if (hv_dev_try_lock(fb->m)) {
+            if (hv_virtio_gpu_frame_info(fb->gpu, &frame) == 1) {
+                fw = frame.width;
+                fh = frame.height;
+                result = 0;
+            }
+            hv_dev_unlock(fb->m);
+        } else if (display_width && display_height) {
+            fw = display_width;
+            fh = display_height;
             result = 0;
         }
-        hv_dev_unlock(fb->m);
     }
     if (result != 0) result = hv_fb_display_get_frame(fb, &px, &fw, &fh, &st);
+    if (result == 0) {
+        display_width = fw;
+        display_height = fh;
+    }
     os_unfair_lock_unlock(&display_lock);
     if (result != 0) return -1;
     if (w) *w = fw;
@@ -291,6 +301,7 @@ int hv_winvm_create(const HvWinVmConfig *c, char *err, size_t errlen) {
     board.poll = board_poll;
 
     os_unfair_lock_lock(&display_lock);
+    display_width = display_height = 0;
     if (display_layer_set && board.fb) hv_fb_metal_set_layer(board.fb, (void *)display_layer);
     atomic_store_explicit(&display_fb, board.fb, memory_order_release);
     os_unfair_lock_unlock(&display_lock);

@@ -542,11 +542,16 @@ int main(void) {
     begin(0x202, 4);
     w32(request + 24, 10);
     ok(g, 32);
-    fake.force_readback = 1;
     begin(0x103, 0);
     w32(request + 32, 64);
     w32(request + 36, 64);
     w32(request + 44, 10);
+    ok(g, 48);
+    /* A native texture can be presented even when a CPU snapshot is unavailable. */
+    assert(hv_virtio_gpu_frame_info(g, &frame) == 1 &&
+           hv_virtio_gpu_metal_texture(g, &frame) == &fake &&
+           !hv_virtio_gpu_frame_blit(g, &frame, pixels, sizeof pixels, 256) && !fake.readbacks);
+    fake.force_readback = 1;
     ok(g, 48);
     assert(hv_virtio_gpu_frame_info(g, &frame) == 1 &&
            hv_virtio_gpu_frame_blit(g, &frame, pixels, sizeof pixels, 256) && pixels[0] == 0x88);

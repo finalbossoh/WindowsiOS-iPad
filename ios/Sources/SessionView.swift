@@ -667,6 +667,11 @@ struct SessionView: View {
                 if vm.direct3DRuntimeInstalled {
                     Toggle("Direct3D 11 (experimental)", isOn: $vm.direct3DEnabled)
                         .font(.footnote)
+                    if vm.direct3DEnabled {
+                        Text("If Windows setup stalls, turn this off before the next boot.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 HStack(spacing: 10) {
                     if !vm.isJITLive {

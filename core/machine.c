@@ -107,7 +107,7 @@ static int init_rest(HvMachine *m) {
 __thread HvCpu *hv_self;
 
 void hv_dev_lock(HvMachine *m) {
-    if (pthread_mutex_trylock(&m->dev_mu) == 0) return;
+    if (hv_dev_try_lock(m)) return;
     uint64_t t0 = m->stats_interval ? mach_absolute_time() : 0;
     pthread_mutex_lock(&m->dev_mu);
     if (m->stats_interval) {

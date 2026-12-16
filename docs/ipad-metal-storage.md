@@ -15,6 +15,8 @@ make -j4 ios-lib
 
 처음 부팅하기 전에 파일 앱의 **나의 iPad → Windows 11 → Machines → Win11**에 `code.fd`, `vars.fd`, `windows11.hvsparse` 또는 준비된 `windows11.img`를 넣고 JIT를 활성화합니다. Actions의 IPA에는 Windows 게스트 디스크와 UEFI 파일이 들어 있지 않습니다. 부팅 준비가 끝나지 않으면 이 화면에 필요한 파일이나 오류가 표시되고, 앱의 파일 폴더에 `boot_status.txt`도 저장됩니다. [Windows 디스크 준비](../README.md#building-provisioning--deploying)
 
+Windows 첫 설정 중 화면이 멈추면 다음 부팅 전에 **Direct3D 11 (experimental)**을 꺼서 기본 Metal 프레임버퍼로 설정을 마칩니다. 같은 Windows 디스크로 다시 부팅할 수 있습니다. `boot_status.txt`의 `uptime_sec`는 마지막으로 저장된 기록의 VM 실행 시간입니다. 앱을 강제 종료하면 마지막 기록이 남습니다.
+
 준비 스크립트는 SHA-256을 확인한 UTM v5.0.9-2 IPA에서 iOS 그래픽 프레임워크 여섯 개를 추출합니다. Xcode는 프레임워크와 라이선스를 앱에 포함하고 앱과 같은 서명으로 프레임워크를 서명합니다. 프레임워크 준비 없이 빌드하면 기본 Metal 프레임버퍼로 실행됩니다. [UTM v5.0.9-2](https://github.com/utmapp/UTM/releases/tag/v5.0.9-2)
 
 ## Windows에서 그래픽 가속 확인
@@ -36,7 +38,7 @@ Direct3D 11은 실험적입니다. VirtIO 큐, 펜스, 스캔아웃 전환에는
 2. 상단에서 **Full Screen**을 선택합니다. 화면 비율은 유지하면서 Windows 화면이 앱 영역 전체를 사용합니다.
 3. **Hide UI**는 상단 조작 바까지 숨깁니다. 화면을 세 손가락으로 탭하거나 키보드에서 **Ctrl+Alt+Esc**를 눌러 조작 바를 다시 표시합니다. **Exit Full Screen**을 누르면 일반 화면으로 돌아갑니다.
 
-Metal은 VirtIO 화면 또는 커서의 상태가 바뀌거나 표시 영역이 달라졌을 때 프레임을 다시 제출합니다. 커서만 움직일 때는 이미 복사한 게스트 화면 텍스처를 재사용합니다. 진단 PNG는 새 프레임이 표시됐을 때 저장하며, PNG 인코딩 중에도 화면 크기 조회와 입력을 계속 처리할 수 있습니다.
+Metal은 VirtIO 화면 또는 커서의 상태가 바뀌거나 표시 영역이 달라졌을 때 프레임을 다시 제출합니다. 커서만 움직일 때는 이미 복사한 게스트 화면 텍스처를 재사용합니다. 진단 PNG는 새 프레임의 픽셀을 CPU에서 바로 읽을 수 있을 때 저장합니다. GPU 텍스처만 있는 프레임은 표시하고 다음 캡처 기회를 기다립니다.
 
 VirtIO GPU에 처리할 명령, 펜스 또는 리셋이 없으면 Metal 렌더러 폴링을 건너뜁니다. 다른 vCPU의 그래픽 명령이나 비동기 펜스 완료는 렌더러를 담당하는 vCPU를 깨웁니다. CPU에서 복사하는 VirtIO 화면은 지원되는 경우 Metal 텍스처의 공유 버퍼에 직접 써서 중간 복사를 줄입니다.
 

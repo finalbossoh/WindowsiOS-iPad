@@ -36,6 +36,11 @@ static NSString *const kFbShaderSource =
      "    return float4(c.rgb, useAlpha ? c.a : 1.0);\n"
      "}\n";
 
+typedef struct {
+    BOOL gpu;
+    uint64_t scanout, cursor, ramfbHash;
+} HvPresentRevision;
+
 @interface HvFbMetalPresenter : NSObject {
 @public
     HvFbDisplay *fb;
@@ -50,7 +55,7 @@ static NSString *const kFbShaderSource =
     dispatch_semaphore_t frameSlot;
     dispatch_source_t timer;
     _Atomic(uint64_t) framesPresented;
-    uint64_t lastHash;
+    HvPresentRevision lastPresented;
     CGSize lastDrawableSize;
 }
 - (instancetype)initWithDisplay:(HvFbDisplay *)display;
@@ -90,11 +95,12 @@ static NSString *const kFbShaderSource =
 - (void)setTargetLayer:(CAMetalLayer *)newLayer {
     os_unfair_lock_lock(&lock);
     if (layer == newLayer) {
+        lastDrawableSize = CGSizeZero;
         os_unfair_lock_unlock(&lock);
         return;
     }
     layer = newLayer;
-    lastHash = 0;
+    lastPresented = (HvPresentRevision){0};
     lastDrawableSize = CGSizeZero;
     if (layer && pipeline) {
         dispatch_block_t cfg = ^{
@@ -138,7 +144,7 @@ static uint64_t quick_frame_hash(const uint8_t *px, uint32_t w, uint32_t h, uint
 }
 
 - (id<MTLTexture>)drawTextureWithSize:(CGSize)drawableSize
-                                 hash:(uint64_t *)hash
+                             revision:(HvPresentRevision *)revision
                                cursor:(uint8_t *)cursorPixels
                              position:(int32_t *)position
                             hasCursor:(BOOL *)hasCursor {
@@ -152,8 +158,17 @@ static uint64_t quick_frame_hash(const uint8_t *px, uint32_t w, uint32_t h, uint
         gpuFrame = hv_virtio_gpu_frame_info(fb->gpu, &frame);
         id<MTLTexture> gpuTexture = nil;
         if (gpuFrame == 1) {
+            revision->gpu = YES;
+            hv_virtio_gpu_revisions(fb->gpu, &revision->scanout, &revision->cursor);
+            BOOL sameScanout = lastPresented.gpu && revision->scanout == lastPresented.scanout;
+            if (sameScanout && revision->cursor == lastPresented.cursor &&
+                CGSizeEqualToSize(drawableSize, lastDrawableSize)) {
+                hv_dev_unlock(fb->m);
+                return nil;
+            }
             *hasCursor = hv_virtio_gpu_cursor(fb->gpu, cursorPixels, 64 * 64 * 4, position);
             gpuTexture = (__bridge id<MTLTexture>)hv_virtio_gpu_metal_texture(fb->gpu, &frame);
+            if (!gpuTexture && sameScanout && texture) gpuTexture = texture;
             if (!gpuTexture) {
                 w = frame.width;
                 h = frame.height;
@@ -174,8 +189,9 @@ static uint64_t quick_frame_hash(const uint8_t *px, uint32_t w, uint32_t h, uint
     }
     if (gpuFrame == 0) {
         if (hv_fb_display_get_frame(fb, &pixels, &w, &h, &stride) != 0) return nil;
-        *hash = quick_frame_hash(pixels, w, h, stride);
-        if (*hash == lastHash && CGSizeEqualToSize(drawableSize, lastDrawableSize)) return nil;
+        revision->ramfbHash = quick_frame_hash(pixels, w, h, stride);
+        if (!lastPresented.gpu && revision->ramfbHash == lastPresented.ramfbHash &&
+            CGSizeEqualToSize(drawableSize, lastDrawableSize)) return nil;
     }
 
     if (texture.width != w || texture.height != h || texture.pixelFormat != format) {
@@ -199,11 +215,11 @@ static uint64_t quick_frame_hash(const uint8_t *px, uint32_t w, uint32_t h, uint
         os_unfair_lock_unlock(&lock);
         return NO;
     }
-    uint64_t hash = 0;
+    HvPresentRevision revision = {0};
     uint8_t cursorPixels[64 * 64 * 4];
     int32_t position[4];
     BOOL hasCursor = NO;
-    id<MTLTexture> frame = [self drawTextureWithSize:dsize hash:&hash cursor:cursorPixels
+    id<MTLTexture> frame = [self drawTextureWithSize:dsize revision:&revision cursor:cursorPixels
                                            position:position hasCursor:&hasCursor];
     os_unfair_lock_unlock(&lock);
     if (!frame) return NO;
@@ -275,7 +291,7 @@ static uint64_t quick_frame_hash(const uint8_t *px, uint32_t w, uint32_t h, uint
         dispatch_semaphore_signal(self->frameSlot);
     }];
     [cb commit];
-    lastHash = hash;
+    lastPresented = revision;
     lastDrawableSize = dsize;
     os_unfair_lock_unlock(&lock);
     return YES;
@@ -330,8 +346,8 @@ static void release_screenshot(void *info, const void *data, size_t size) {
     free((void *)data);
 }
 
-int hv_fb_save_png(HvFbDisplay *fb, const char *path) {
-    if (!fb || !path) return -1;
+void *hv_fb_copy_image(HvFbDisplay *fb) {
+    if (!fb) return NULL;
     const uint8_t *px = NULL;
     uint32_t w = 0, h = 0, stride = 0;
     @autoreleasepool {
@@ -359,7 +375,7 @@ int hv_fb_save_png(HvFbDisplay *fb, const char *path) {
             hv_dev_unlock(fb->m);
         }
         if (gpuFrame == 0) {
-            if (hv_fb_display_get_frame(fb, &px, &w, &h, &stride) != 0) return -1;
+            if (hv_fb_display_get_frame(fb, &px, &w, &h, &stride) != 0) return NULL;
             size_t rowBytes = (size_t)w * 4;
             copy = malloc(rowBytes * h);
             if (copy) {
@@ -368,7 +384,7 @@ int hv_fb_save_png(HvFbDisplay *fb, const char *path) {
                 }
             }
         }
-        if (!copy) return -1;
+        if (!copy) return NULL;
         size_t rowBytes = (size_t)w * 4;
         size_t total = rowBytes * h;
         for (size_t offset = 0; rgb && offset < total; offset += 4) {
@@ -383,23 +399,32 @@ int hv_fb_save_png(HvFbDisplay *fb, const char *path) {
             if (prov) CGDataProviderRelease(prov);
             else free(copy);
             if (cs) CGColorSpaceRelease(cs);
-            return -1;
+            return NULL;
         }
         CGBitmapInfo bmi = kCGBitmapByteOrder32Little | (CGBitmapInfo)kCGImageAlphaNoneSkipFirst;
         CGImageRef img = CGImageCreate(w, h, 8, 32, rowBytes, cs, bmi, prov, NULL, false, kCGRenderingIntentDefault);
-        int rc = -1;
-        if (img) {
-            NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]];
+        CGDataProviderRelease(prov);
+        CGColorSpaceRelease(cs);
+        return img;
+    }
+}
+
+int hv_fb_write_png(void *image, const char *path) {
+    CGImageRef img = image;
+    if (!img) return -1;
+    @autoreleasepool {
+        NSString *name = path ? [NSString stringWithUTF8String:path] : nil;
+        NSURL *url = name ? [NSURL fileURLWithPath:name] : nil;
+        int result = -1;
+        if (url) {
             CGImageDestinationRef dst = CGImageDestinationCreateWithURL((__bridge CFURLRef)url, CFSTR("public.png"), 1, NULL);
             if (dst) {
                 CGImageDestinationAddImage(dst, img, NULL);
-                if (CGImageDestinationFinalize(dst)) rc = 0;
+                result = CGImageDestinationFinalize(dst) ? 0 : -1;
                 CFRelease(dst);
             }
-            CGImageRelease(img);
         }
-        CGDataProviderRelease(prov);
-        CGColorSpaceRelease(cs);
-        return rc;
+        CGImageRelease(img);
+        return result;
     }
 }

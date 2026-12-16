@@ -14,6 +14,8 @@ void hv_virtio_gpu_destroy(HvVirtioGpu *);
 void hv_virtio_gpu_poll_metal(HvVirtioGpu *);
 void hv_virtio_gpu_destroy_metal(HvVirtioGpu *);
 int hv_virtio_gpu_frame_info(HvVirtioGpu *, WinRamfb *);
+/* Read under the device lock. Pending fences do not advance the scanout revision. */
+void hv_virtio_gpu_revisions(const HvVirtioGpu *, uint64_t *scanout, uint64_t *cursor);
 int hv_virtio_gpu_frame_blit(HvVirtioGpu *, const WinRamfb *, void *, size_t, size_t);
 /* Borrowed until scanout changes or destruction; retain before unlocking. */
 void *hv_virtio_gpu_metal_texture(HvVirtioGpu *, const WinRamfb *);

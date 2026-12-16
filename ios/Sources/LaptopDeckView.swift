@@ -794,7 +794,7 @@ struct LaptopDeckView: View {
             SceneOrientationController.rotateDeckOrientation()
         case .openStudioMode:
             withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                vm.postureMode = .fullScreen
+                vm.enterFullScreen()
             }
         case .acpiPower:
             WinIOSBridge.shared.pressPowerButton()

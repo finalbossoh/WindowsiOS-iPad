@@ -26,6 +26,7 @@ typedef NS_ENUM(NSInteger, WinIOSGuestMemoryMode) {
 @property (nonatomic, readonly) NSString *vmStatusText;
 @property (nonatomic, readonly) uint32_t framebufferWidth;
 @property (nonatomic, readonly) uint32_t framebufferHeight;
+@property (nonatomic, readonly) CGSize framebufferSize;
 @property (nonatomic, readonly) uint64_t presentedFrames;
 @property (nonatomic, readonly) uint64_t availableMemoryMB;
 @property (nonatomic, readonly) BOOL usbKeyboardReady;

@@ -11,6 +11,8 @@ final class PointerController {
     var cursorX: Double = 0.5
     var cursorY: Double = 0.5
     private(set) var heldButtons: UInt8 = 0
+    private var hardwareButtons: UInt8 = 0
+    private var pressedButtons: UInt8 { heldButtons | hardwareButtons }
 
     private var lastTapTime: CFTimeInterval = 0
     private var lastTapX: Double = 0.5
@@ -21,7 +23,7 @@ final class PointerController {
     func moveAbsolute(x: Double, y: Double, extraButtons: UInt8 = 0) {
         cursorX = min(1.0, max(0.0, x))
         cursorY = min(1.0, max(0.0, y))
-        WinIOSBridge.shared.sendTabletNormalizedX(cursorX, y: cursorY, buttons: heldButtons | extraButtons, wheel: 0)
+        WinIOSBridge.shared.sendTabletNormalizedX(cursorX, y: cursorY, buttons: pressedButtons | extraButtons, wheel: 0)
     }
 
     func moveRelative(dxPoints: CGFloat, dyPoints: CGFloat, padWidth: CGFloat, padHeight: CGFloat, extraButtons: UInt8 = 0) {
@@ -34,7 +36,7 @@ final class PointerController {
         let dy = (Double(dyPoints) / refH) * gain
         cursorX = min(1.0, max(0.0, cursorX + dx))
         cursorY = min(1.0, max(0.0, cursorY + dy))
-        WinIOSBridge.shared.sendTabletNormalizedX(cursorX, y: cursorY, buttons: heldButtons | extraButtons, wheel: 0)
+        WinIOSBridge.shared.sendTabletNormalizedX(cursorX, y: cursorY, buttons: pressedButtons | extraButtons, wheel: 0)
     }
 
     func setHeldButton(_ mask: UInt8, down: Bool) {
@@ -43,12 +45,18 @@ final class PointerController {
         } else {
             heldButtons &= ~mask
         }
-        WinIOSBridge.shared.sendTabletNormalizedX(cursorX, y: cursorY, buttons: heldButtons, wheel: 0)
+        WinIOSBridge.shared.sendTabletNormalizedX(cursorX, y: cursorY, buttons: pressedButtons, wheel: 0)
+    }
+
+    func setHardwareButtons(_ mask: UInt8) {
+        guard mask != hardwareButtons else { return }
+        hardwareButtons = mask
+        WinIOSBridge.shared.sendTabletNormalizedX(cursorX, y: cursorY, buttons: pressedButtons, wheel: 0)
     }
 
     func scroll(steps: Int8) {
         guard steps != 0 else { return }
-        WinIOSBridge.shared.sendTabletNormalizedX(cursorX, y: cursorY, buttons: heldButtons, wheel: steps)
+        WinIOSBridge.shared.sendTabletNormalizedX(cursorX, y: cursorY, buttons: pressedButtons, wheel: steps)
     }
 
     /// Direct-touch tap on the Windows display with automatic double-click coordinate snapping
@@ -71,15 +79,15 @@ final class PointerController {
         let tx = cursorX
         let ty = cursorY
         // 1. Move cursor onto target so XAML hover states engage
-        WinIOSBridge.shared.sendTabletNormalizedX(tx, y: ty, buttons: heldButtons, wheel: 0)
+        WinIOSBridge.shared.sendTabletNormalizedX(tx, y: ty, buttons: pressedButtons, wheel: 0)
         // 2. Press button after 14 ms
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.014) { [weak self] in
             guard let self else { return }
-            WinIOSBridge.shared.sendTabletNormalizedX(tx, y: ty, buttons: self.heldButtons | buttonMask, wheel: 0)
+            WinIOSBridge.shared.sendTabletNormalizedX(tx, y: ty, buttons: self.pressedButtons | buttonMask, wheel: 0)
             // 3. Release button after 55 ms
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.055) { [weak self] in
                 guard let self else { return }
-                WinIOSBridge.shared.sendTabletNormalizedX(tx, y: ty, buttons: self.heldButtons, wheel: 0)
+                WinIOSBridge.shared.sendTabletNormalizedX(tx, y: ty, buttons: self.pressedButtons, wheel: 0)
             }
         }
     }
@@ -88,10 +96,10 @@ final class PointerController {
     func clickAtCurrent(buttonMask: UInt8) {
         let tx = cursorX
         let ty = cursorY
-        WinIOSBridge.shared.sendTabletNormalizedX(tx, y: ty, buttons: heldButtons | buttonMask, wheel: 0)
+        WinIOSBridge.shared.sendTabletNormalizedX(tx, y: ty, buttons: pressedButtons | buttonMask, wheel: 0)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.048) { [weak self] in
             guard let self else { return }
-            WinIOSBridge.shared.sendTabletNormalizedX(tx, y: ty, buttons: self.heldButtons, wheel: 0)
+            WinIOSBridge.shared.sendTabletNormalizedX(tx, y: ty, buttons: self.pressedButtons, wheel: 0)
         }
     }
 }

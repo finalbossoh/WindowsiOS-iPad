@@ -48,6 +48,7 @@ struct HvVirtioGpu {
     unsigned pending_count;
     uint32_t scanout, x, y, width, height, stride, offset, generation;
     uint64_t publish_fence;
+    uint64_t scanout_revision, cursor_revision;
     int frame_ready;
     int reset_pending;
     void *texture;
@@ -102,6 +103,12 @@ static void clear_scanout(HvVirtioGpu *g) {
     g->publish_fence = 0;
     g->generation++;
 }
+
+static void publish_scanout(HvVirtioGpu *g) {
+    g->frame_ready = 1;
+    g->publish_fence = 0;
+    g->scanout_revision++;
+}
 static void unmap(HvVirtioGpu *g, Resource *r) {
     if (r->map) {
         g->backend.unmap(g->backend.opaque, r->id);
@@ -114,8 +121,10 @@ static void unmap(HvVirtioGpu *g, Resource *r) {
 static void unref(HvVirtioGpu *g, Resource *r) {
     if (g->scanout == r->id)
         clear_scanout(g);
-    if (g->cursor_id == r->id)
+    if (g->cursor_id == r->id) {
         g->cursor_id = 0;
+        g->cursor_revision++;
+    }
     if (r->blob) {
         unmap(g, r);
         g->backend.resource_unref(g->backend.opaque, r->id);
@@ -207,7 +216,7 @@ static void retire(HvVirtioGpu *g) {
         *link = p->next;
         g->pending_count--;
         if (p->publish && p->token == g->publish_fence && u32(p->response) == OK)
-            g->frame_ready = 1;
+            publish_scanout(g);
         /* Callbacks only touch the pending list, never VirtIO/device locks. */
         pthread_mutex_unlock(&g->fence_mu);
         complete(g, &p->elem, p->response, 24);
@@ -277,7 +286,8 @@ static void edid(uint8_t *p) {
         sum += p[i];
     p[127] = (uint8_t)(0 - sum);
 }
-static uint32_t command(HvVirtioGpu *g, const uint8_t *p, size_t n, uint8_t *out, uint32_t *out_size) {
+static uint32_t command(HvVirtioGpu *g, const uint8_t *p, size_t n, uint8_t *out, uint32_t *out_size,
+                        int *scanout_changed) {
     uint32_t op = u32(p), ctx = u32(p + 16);
     Resource *r = NULL;
     uint32_t a = n >= 28 ? u32(p + 24) : 0, b = n >= 32 ? u32(p + 28) : 0;
@@ -354,13 +364,13 @@ static uint32_t command(HvVirtioGpu *g, const uint8_t *p, size_t n, uint8_t *out
         clear_scanout(g);
         g->texture = texture;
         g->scanout = id;
-        g->frame_ready = 1;
         g->x = x;
         g->y = y;
         g->width = w;
         g->height = h;
         g->stride = r->width * 4;
         g->offset = 0;
+        *scanout_changed = 1;
         return OK;
     }
     case 0x104:
@@ -369,6 +379,7 @@ static uint32_t command(HvVirtioGpu *g, const uint8_t *p, size_t n, uint8_t *out
         if (r->blob == 2 && g->scanout == r->id && !g->texture && r->pixels &&
             g->backend.readback(g->backend.opaque, r->id, r->width, r->height, r->width * 4, r->pixels))
             return BAD;
+        *scanout_changed = r->id == g->scanout;
         return OK;
     case 0x105: {
         NEED(56);
@@ -384,6 +395,9 @@ static uint32_t command(HvVirtioGpu *g, const uint8_t *p, size_t n, uint8_t *out
                          (size_t)w * 4))
                 return BAD_PARAMETER;
         }
+        *scanout_changed = r->id == g->scanout;
+        if (r->id == g->cursor_id)
+            g->cursor_revision++;
         return OK;
     }
     case 0x106: {
@@ -498,13 +512,13 @@ static uint32_t command(HvVirtioGpu *g, const uint8_t *p, size_t n, uint8_t *out
         clear_scanout(g);
         g->texture = texture;
         g->scanout = id;
-        g->frame_ready = 1;
         g->width = w;
         g->height = h;
         g->x = g->y = 0;
         g->stride = stride;
         g->offset = offset;
         r->format = fmt;
+        *scanout_changed = 1;
         return OK;
     }
     case 0x200: {
@@ -632,6 +646,7 @@ static uint32_t command(HvVirtioGpu *g, const uint8_t *p, size_t n, uint8_t *out
         r->map = map;
         r->map_size = r->size;
         r->map_offset = offset;
+        *scanout_changed = r->id == g->scanout && !g->texture;
         w32(out + 24, info);
         w32(out + 28, 0);
         *out_size = 32;
@@ -659,8 +674,11 @@ static void drain_queue(HvVirtio *v, int qi) {
             uint8_t p[56];
             if (popped > 0 && hv_virtq_read(v, &e, 0, p, sizeof p) == sizeof p &&
                 (u32(p) == 0x300 || u32(p) == 0x301) && u32(p + 24) == 0) {
-                g->cursor_x = u32(p + 28);
-                g->cursor_y = u32(p + 32);
+                uint32_t x = u32(p + 28), y = u32(p + 32);
+                if (x != g->cursor_x || y != g->cursor_y || u32(p) == 0x300)
+                    g->cursor_revision++;
+                g->cursor_x = x;
+                g->cursor_y = y;
                 if (u32(p) == 0x300) {
                     Resource *r = resource(g, u32(p + 40));
                     g->cursor_id = r && !r->blob && r->width == 64 && r->height == 64 ? r->id : 0;
@@ -680,18 +698,23 @@ static void drain_queue(HvVirtio *v, int qi) {
                 readable += e.seg[i].len;
         uint8_t out[4120] = {0}, header[24] = {0};
         uint32_t size = 24, status = BAD_PARAMETER;
+        int scanout_changed = 0;
         if (popped > 0 && readable >= 24 && readable <= MAX_COMMAND &&
             hv_virtq_read(v, &e, 0, header, 24) == 24) {
             memcpy(out, header, 24);
             w32(out + 4, u32(header + 4) & 3u);
-            uint8_t *p = malloc((size_t)readable);
+            uint8_t local[512];
+            uint8_t *p = readable <= sizeof local ? local : malloc((size_t)readable);
             if (!p)
                 status = OOM;
             else {
+                memcpy(p, header, sizeof header);
+                uint32_t body = (uint32_t)readable - sizeof header;
                 if (!(u32(header + 4) & ~3u) &&
-                    hv_virtq_read(v, &e, 0, p, (uint32_t)readable) == readable)
-                    status = command(g, p, (size_t)readable, out, &size);
-                free(p);
+                    hv_virtq_read(v, &e, sizeof header, p + sizeof header, body) == body)
+                    status = command(g, p, (size_t)readable, out, &size, &scanout_changed);
+                if (p != local)
+                    free(p);
             }
         }
         if (hv_virtq_writable(&e) < size) {
@@ -699,14 +722,15 @@ static void drain_queue(HvVirtio *v, int qi) {
             size = 24;
         }
         w32(out, status);
-        uint32_t ctx = u32(header + 16), op = u32(header);
+        uint32_t ctx = u32(header + 16);
         int publish = 0;
-        if (status == OK && (op == 0x10d || op == 0x103 || op == 0x104)) {
+        if (status == OK && scanout_changed) {
             Resource *r = resource(g, g->scanout);
             if (r && r->blob && context(g, r->owner)) {
                 ctx = r->owner;
                 publish = 1;
-            }
+            } else
+                publish_scanout(g);
         }
         if (status == OK && context(g, ctx) && ((u32(header + 4) & 1) || publish)) {
             uint32_t ring = (u32(header + 4) & 2) ? header[20] : 0;
@@ -759,6 +783,7 @@ static void perform_reset(HvVirtio *v) {
     HvVirtioGpu *g = v->dev;
     clear_scanout(g);
     g->cursor_id = 0;
+    g->cursor_revision++;
     pthread_mutex_lock(&g->fence_mu);
     Pending *p = g->pending;
     g->pending = g->pending_tail = NULL;
@@ -887,6 +912,11 @@ int hv_virtio_gpu_frame_info(HvVirtioGpu *g, WinRamfb *f) {
                     .stride = g->stride,
                     .fourcc = fourcc(r->format)};
     return 1;
+}
+
+void hv_virtio_gpu_revisions(const HvVirtioGpu *g, uint64_t *scanout, uint64_t *cursor) {
+    *scanout = g->scanout_revision;
+    *cursor = g->cursor_revision;
 }
 static int same_frame(HvVirtioGpu *g, const WinRamfb *expected) {
     WinRamfb f;

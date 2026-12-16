@@ -96,6 +96,7 @@ targets:
       - sdk: AudioToolbox.framework
       - sdk: CoreGraphics.framework
       - sdk: ImageIO.framework
+      - sdk: GameController.framework
       - sdk: UniformTypeIdentifiers.framework
     postBuildScripts:
       - name: Embed Metal graphics runtime

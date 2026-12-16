@@ -232,7 +232,7 @@ static WinGpuBackend backend(void) {
                            .reset = reset,
                            .destroy = destroy};
 }
-static uint8_t request[512];
+static uint8_t request[1024];
 static unsigned sequence[2];
 static HvVirtio *v;
 static uint8_t *reply(void) { return ram + 0x18000; }
@@ -314,6 +314,8 @@ int main(void) {
     send(g, 0, 24, 4096);
     assert(r32(reply()) == 0x1101 && r32(reply() + 32) == 1280 && r32(reply() + 36) == 720);
     assert(irq_level && v->pci.bar_read(&v->pci, 4, 0x1000, 1) == 1 && !irq_level);
+    send(g, 0, sizeof request, 4096);
+    assert(r32(reply()) == 0x1101 && r32(reply() + 32) == 1280 && r32(reply() + 36) == 720);
     begin(0x108, 0);
     send(g, 0, 32, 4096);
     assert(r32(reply()) == 0x1102 && r32(reply() + 24) == 7 && r32(reply() + 32) == 60);
@@ -396,6 +398,30 @@ int main(void) {
     WinRamfb frame;
     assert(hv_virtio_gpu_frame_info(g, &frame) == 1 && frame.width == 64 &&
            hv_virtio_gpu_metal_texture(g, &frame) == &fake);
+    uint64_t frame_revision, cursor_revision, first_frame;
+    hv_virtio_gpu_revisions(g, &first_frame, &cursor_revision);
+    assert(first_frame > 0);
+    begin(0x104, 0);
+    w32(request + 32, 64);
+    w32(request + 36, 64);
+    w32(request + 40, 9);
+    ok(g, 48);
+    hv_virtio_gpu_revisions(g, &frame_revision, &cursor_revision);
+    assert(frame_revision == first_frame && hv_virtio_gpu_frame_info(g, &frame) == 1);
+
+    fake.delayed = 1;
+    before = used(0);
+    w32(request + 40, 8);
+    send(g, 0, 48, 4096);
+    hv_virtio_gpu_revisions(g, &frame_revision, &cursor_revision);
+    assert(frame_revision == first_frame && used(0) == before);
+    assert(hv_virtio_gpu_frame_info(g, &frame) == -1);
+    fake.done(fake.cookie, fake.ctx, fake.ring, fake.token);
+    hv_virtio_gpu_poll(g);
+    hv_virtio_gpu_revisions(g, &frame_revision, &cursor_revision);
+    assert(frame_revision == first_frame + 1 && used(0) == before + 1);
+    assert(hv_virtio_gpu_frame_info(g, &frame) == 1);
+    fake.delayed = 0;
     uint8_t pixels[64 * 64 * 4];
     assert(hv_virtio_gpu_frame_blit(g, &frame, pixels, sizeof pixels, 256));
     assert(r32(pixels + 36) == 0x7cab391e);
@@ -442,11 +468,18 @@ int main(void) {
     int32_t position[4];
     assert(hv_virtio_gpu_cursor(g, pixels, sizeof pixels, position) && position[0] == 45 &&
            position[1] == 66 && position[2] == 3 && position[3] == 4);
+    uint64_t base_frame, base_cursor;
+    hv_virtio_gpu_revisions(g, &base_frame, &base_cursor);
     begin(0x301, 0);
     w32(request + 28, 100);
     w32(request + 32, 200);
     send(g, 1, 56, 0);
     assert(hv_virtio_gpu_cursor(g, pixels, sizeof pixels, position) && position[0] == 100);
+    hv_virtio_gpu_revisions(g, &frame_revision, &cursor_revision);
+    assert(frame_revision == base_frame && cursor_revision == base_cursor + 1);
+    send(g, 1, 56, 0);
+    hv_virtio_gpu_revisions(g, &frame_revision, &cursor_revision);
+    assert(frame_revision == base_frame && cursor_revision == base_cursor + 1);
     /* Windows' GDI path uses a typed 3D resource and a VirGL shadow context. */
     begin(0x200, 4);
     w32(request + 24, 4);

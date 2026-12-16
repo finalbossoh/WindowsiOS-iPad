@@ -5,6 +5,7 @@ import UIKit
 struct SessionView: View {
     @ObservedObject var vm: VMViewModel
     private let uiHaptic = UIImpactFeedbackGenerator(style: .light)
+    private var hardwareInputEnabled: Bool { vm.isVMRunning && vm.activeSafariURL == nil }
 
     var body: some View {
         GeometryReader { geo in
@@ -125,9 +126,10 @@ struct SessionView: View {
                         trackpadMode: $vm.trackpadMode,
                         rightClickArmed: $vm.rightClickArmed,
                         keyboardVisible: .constant(false),
+                        hardwareInputEnabled: hardwareInputEnabled,
                         onThreeFingerTap: {
                             withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                                vm.postureMode = .fullScreen
+                                vm.enterFullScreen()
                             }
                         }
                     )
@@ -184,74 +186,66 @@ struct SessionView: View {
         let w = geo.size.width
         let h = geo.size.height
         let isPortrait = h > w
+        let fullScreen = vm.postureMode == .fullScreen
+        let controlsHidden = fullScreen && !vm.controlBarVisible && vm.isVMRunning
         let safeTop = max(geo.safeAreaInsets.top + 8.0, isPortrait ? 54.0 : 12.0)
         let safeBottom = max(geo.safeAreaInsets.bottom + 8.0, 12.0)
+        let framedHeight = isPortrait ? min((w - 20) * 0.76, h * 0.64) : h - 14
 
         ZStack {
-            // Sculpted Obsidian-Sapphire Studio Backdrop (eliminates dead-flat black letterbox bars!)
-            studioObsidianBackdrop(size: geo.size)
-
-            if isPortrait {
-                // Unfolded Portrait Studio Canvas: Framed PixelSense Display + Sleek Studio Telemetry & Quick Deck
-                VStack(spacing: 14) {
+            if fullScreen {
+                Color.black.ignoresSafeArea()
+            } else {
+                studioObsidianBackdrop(size: geo.size)
+            }
+            VStack(spacing: fullScreen ? 0 : 14) {
+                if isPortrait && !fullScreen {
                     Spacer(minLength: safeTop + (vm.controlBarVisible ? 44 : 8))
-
-                    // Precision Diamond-Cut Framed Display
-                    framedStudioDisplay(
-                        maxWidth: w - 20,
-                        maxHeight: min((w - 20) * 0.76, h * 0.64)
-                    )
-
-                    // Subtle Monospaced Hardware Spec Strip + Studio Quick Pad
+                }
+                framedStudioDisplay(
+                    maxWidth: max(1, fullScreen ? w : w - (isPortrait ? 20 : 16)),
+                    maxHeight: max(1, fullScreen ? h : framedHeight),
+                    fullScreen: fullScreen
+                )
+                if isPortrait && !fullScreen {
                     surfaceStudioFooterStrip(viewportSize: geo.size)
                         .padding(.horizontal, 18)
-
                     Spacer(minLength: safeBottom)
                 }
-            } else {
-                // Landscape Open Canvas: Maximum Edge-to-Edge Framed Display
-                framedStudioDisplay(
-                    maxWidth: w - 16,
-                    maxHeight: h - 14
-                )
             }
 
-            // Floating Smoked-Obsidian Surface Command Pill
-            VStack {
-                if vm.controlBarVisible {
-                    surfaceStudioCommandPill(viewportSize: geo.size)
-                        .padding(.top, safeTop)
-                        .padding(.horizontal, 14)
-                        .transition(.move(edge: .top).combined(with: .opacity))
-                } else {
-                    HStack {
-                        Spacer()
-                        Button {
-                            uiHaptic.impactOccurred()
-                            withAnimation(.spring(response: 0.25, dampingFraction: 0.86)) {
-                                vm.controlBarVisible = true
-                            }
-                        } label: {
-                            HStack(spacing: 6) {
-                                Circle()
-                                    .fill(vm.isJITLive ? Color.white.opacity(0.85) : Color.orange)
-                                    .frame(width: 5, height: 5)
-                                WindowsLogoMark(size: 10, color: .white.opacity(0.90))
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .background(Color(red: 0.05, green: 0.065, blue: 0.11).opacity(0.82), in: Capsule())
-                            .overlay(
-                                Capsule()
-                                    .strokeBorder(Color(red: 0.72, green: 0.82, blue: 1.0).opacity(0.24), lineWidth: 0.65)
-                            )
-                        }
-                        .buttonStyle(.plain)
-                        .padding(.top, safeTop)
-                        .padding(.trailing, 16)
+            if vm.controlBarVisible {
+                surfaceStudioCommandPill(viewportSize: geo.size)
+                    .padding(.top, safeTop)
+                    .padding(.horizontal, 14)
+                    .frame(maxHeight: .infinity, alignment: .top)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            } else if !controlsHidden {
+                Button {
+                    uiHaptic.impactOccurred()
+                    withAnimation(.spring(response: 0.25, dampingFraction: 0.86)) {
+                        vm.controlBarVisible = true
                     }
+                } label: {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(vm.isJITLive ? Color.white.opacity(0.85) : Color.orange)
+                            .frame(width: 5, height: 5)
+                        WindowsLogoMark(size: 10, color: .white.opacity(0.90))
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color(red: 0.05, green: 0.065, blue: 0.11).opacity(0.82), in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(Color(red: 0.72, green: 0.82, blue: 1.0).opacity(0.24), lineWidth: 0.65)
+                    )
                 }
-                Spacer()
+                .buttonStyle(.plain)
+                .accessibilityLabel("Show controls")
+                .padding(.top, safeTop)
+                .padding(.trailing, 16)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
             }
         }
     }
@@ -283,32 +277,39 @@ struct SessionView: View {
         .ignoresSafeArea()
     }
 
-    private func framedStudioDisplay(maxWidth: CGFloat, maxHeight: CGFloat) -> some View {
+    private func framedStudioDisplay(maxWidth: CGFloat, maxHeight: CGFloat, fullScreen: Bool) -> some View {
         let fbAspect: CGFloat = (vm.fbWidth > 0 && vm.fbHeight > 0)
             ? CGFloat(vm.fbWidth) / CGFloat(vm.fbHeight)
             : (4.0 / 3.0)
-        let fittedW = min(maxWidth, maxHeight * fbAspect)
-        let fittedH = fittedW / fbAspect
+        let fittedW = fullScreen ? maxWidth : min(maxWidth, maxHeight * fbAspect)
+        let fittedH = fullScreen ? maxHeight : fittedW / fbAspect
+        let border: CGFloat = fullScreen ? 0 : 3.5
 
         return ZStack {
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .fill(Color.black)
-                .shadow(color: .black.opacity(0.75), radius: 26, x: 0, y: 12)
+            if !fullScreen {
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(Color.black)
+                    .shadow(color: .black.opacity(0.75), radius: 26, x: 0, y: 12)
+            }
 
             MetalDisplayView(
                 trackpadMode: $vm.trackpadMode,
                 rightClickArmed: $vm.rightClickArmed,
                 keyboardVisible: $vm.systemKeyboardVisible,
+                hardwareInputEnabled: hardwareInputEnabled,
+                onControlsShortcut: { vm.controlBarVisible = true },
                 onThreeFingerTap: {
                     withAnimation(.spring(response: 0.25, dampingFraction: 0.86)) {
-                        vm.controlBarVisible.toggle()
+                        vm.toggleControls()
                     }
                 }
             )
-            .clipShape(RoundedRectangle(cornerRadius: 8.5, style: .continuous))
-            .padding(3.5)
+            .accessibilityLabel("Windows display")
+            .accessibilityAction(named: Text("Show controls")) { vm.controlBarVisible = true }
+            .clipShape(RoundedRectangle(cornerRadius: fullScreen ? 0 : 8.5, style: .continuous))
+            .padding(border)
         }
-        .frame(width: fittedW + 7, height: fittedH + 7)
+        .frame(width: fittedW + 2 * border, height: fittedH + 2 * border)
         .overlay(
             RoundedRectangle(cornerRadius: 11, style: .continuous)
                 .strokeBorder(
@@ -322,6 +323,8 @@ struct SessionView: View {
                     ),
                     lineWidth: 0.85
                 )
+                .opacity(fullScreen ? 0 : 1)
+                .allowsHitTesting(false)
         )
     }
 
@@ -432,7 +435,8 @@ struct SessionView: View {
     // MARK: - Smoked-Obsidian Surface Studio Floating Command Pill
 
     private func surfaceStudioCommandPill(viewportSize: CGSize) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        let fullScreen = vm.postureMode == .fullScreen
+        return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
                 // Authentic 4-pane Start button
                 Button {
@@ -450,6 +454,21 @@ struct SessionView: View {
                     .background(Color(red: 0.90, green: 0.94, blue: 1.0), in: Capsule())
                 }
                 .buttonStyle(.plain)
+
+                studioPillItem(
+                    icon: fullScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                    label: fullScreen ? "Exit Full Screen" : "Full Screen"
+                ) {
+                    if fullScreen { vm.leaveFullScreen() }
+                    else { vm.enterFullScreen() }
+                }
+
+                if fullScreen && vm.isVMRunning {
+                    studioPillItem(icon: "eye.slash", label: "Hide UI") {
+                        vm.toggleControls()
+                    }
+                    .accessibilityHint("Tap the display with three fingers or press Control, Alt and Escape to show controls.")
+                }
 
                 studioPillItem(icon: "laptopcomputer", label: "Laptop") {
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
@@ -503,9 +522,11 @@ struct SessionView: View {
                     WinIOSBridge.shared.pressPowerButton()
                 }
 
-                studioPillItem(icon: "chevron.up", label: "") {
-                    withAnimation(.spring(response: 0.25, dampingFraction: 0.86)) {
-                        vm.controlBarVisible = false
+                if !fullScreen {
+                    studioPillItem(icon: "chevron.up", label: "") {
+                        withAnimation(.spring(response: 0.25, dampingFraction: 0.86)) {
+                            vm.toggleControls()
+                        }
                     }
                 }
             }

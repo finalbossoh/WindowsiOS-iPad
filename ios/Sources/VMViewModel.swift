@@ -25,7 +25,7 @@ struct SafariSheet: UIViewControllerRepresentable {
 enum PostureMode: String, CaseIterable {
     case auto = "Auto"
     case laptop = "Laptop"
-    case fullScreen = "Studio"
+    case fullScreen = "Full Screen"
 
     var iconName: String {
         switch self {
@@ -147,6 +147,7 @@ final class VMViewModel: ObservableObject {
         case .fullScreen:
             return false
         case .auto:
+            if UIDevice.current.userInterfaceIdiom == .pad { return false }
             // Hardware hinge folded into laptop posture (partiallyOpen == 2, or live hinge angle 30°..166°)
             if hingeStatusRaw == 2 {
                 return true
@@ -180,10 +181,27 @@ final class VMViewModel: ObservableObject {
             postureMode = .laptop
             SceneOrientationController.alignForLaptopPostureIfLandscape(size: viewportSize)
         case .laptop:
-            postureMode = .fullScreen
+            enterFullScreen()
         case .fullScreen:
-            postureMode = .auto
+            leaveFullScreen()
         }
+    }
+
+    func enterFullScreen() {
+        postureMode = .fullScreen
+        controlBarVisible = true
+        systemKeyboardVisible = false
+    }
+
+    func leaveFullScreen() {
+        postureMode = .auto
+        controlBarVisible = true
+        systemKeyboardVisible = false
+    }
+
+    func toggleControls() {
+        controlBarVisible.toggle()
+        if !controlBarVisible { systemKeyboardVisible = false }
     }
 
     func launchGuestEdgeBrowser() {
@@ -231,13 +249,19 @@ final class VMViewModel: ObservableObject {
         let b = WinIOSBridge.shared
         isJITLive = b.isJITLive
         isDebuggerAttached = b.isDebuggerAttached
-        isVMRunning = b.isVMRunning
+        let running = b.isVMRunning
+        if isVMRunning && !running {
+            controlBarVisible = true
+            systemKeyboardVisible = false
+        }
+        isVMRunning = running
         isUnpacking = b.isUnpacking
         unpackProgress = b.unpackProgress
         jitStatusText = b.jitStatusText
         vmStatusText = b.vmStatusText
-        fbWidth = b.framebufferWidth
-        fbHeight = b.framebufferHeight
+        let frame = b.framebufferSize
+        fbWidth = UInt32(frame.width)
+        fbHeight = UInt32(frame.height)
         presentedFrames = b.presentedFrames
         availableMemoryMB = b.availableMemoryMB
         usbKeyboardReady = b.usbKeyboardReady

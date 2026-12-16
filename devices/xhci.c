@@ -941,7 +941,7 @@ void hv_xhci_tablet(HvXhci *x, int abs_x, int abs_y, uint8_t buttons, int8_t whe
         if (prev[0] == rep[0] && prev[5] == 0) {
             memcpy(prev, rep, 6);
             pthread_mutex_unlock(&x->mu);
-            hv_machine_wake(x->m);
+            /* The pending report has already scheduled device work. */
             return;
         }
     }

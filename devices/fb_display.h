@@ -36,10 +36,12 @@ HvFbDisplay *hv_fb_display_create(HvMachine *m, HvFwCfg *fw_cfg);
 /* Thread-safe snapshot of current scanout pointer and dimensions; returns 0 if active, -1 if not yet set. */
 int hv_fb_display_get_frame(HvFbDisplay *fb, const uint8_t **pixels, uint32_t *w, uint32_t *h, uint32_t *stride);
 
-/* Metal layer presentation & PNG screenshot helpers (implemented in devices/fb_metal.m) */
+/* Metal presentation and screenshots (implemented in fb_metal.m). */
 void hv_fb_metal_set_layer(HvFbDisplay *fb, void *ca_metal_layer);
 void hv_fb_metal_stop(HvFbDisplay *fb);
 uint64_t hv_fb_metal_frames(HvFbDisplay *fb);
-int hv_fb_save_png(HvFbDisplay *fb, const char *path);
+/* The PNG writer consumes the retained snapshot, including when writing fails. */
+void *hv_fb_copy_image(HvFbDisplay *fb);
+int hv_fb_write_png(void *image, const char *path);
 
 #endif

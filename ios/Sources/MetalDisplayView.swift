@@ -12,8 +12,15 @@ final class MetalCanvasUIView: UIView, UIKeyInput {
     var rightClickArmed: Bool = false
     var onRightClickConsumed: (() -> Void)?
     var onThreeFingerTap: (() -> Void)?
+    var onControlsShortcut: (() -> Void)?
+    var hardwareInputEnabled = false {
+        didSet {
+            if oldValue != hardwareInputEnabled { updateHardwareInput() }
+        }
+    }
 
     private var activeDragButtons: UInt8 = 0
+    private var wantsSoftwareKeyboard = false
     private var panLastPoint: CGPoint = .zero
     private var scrollAccum: CGFloat = 0
     private let tapHaptic = UIImpactFeedbackGenerator(style: .light)
@@ -59,9 +66,6 @@ final class MetalCanvasUIView: UIView, UIKeyInput {
         let scrollPan = UIPanGestureRecognizer(target: self, action: #selector(handleTwoFingerScroll(_:)))
         scrollPan.minimumNumberOfTouches = 2
         scrollPan.maximumNumberOfTouches = 2
-        if #available(iOS 13.4, *) {
-            scrollPan.allowedScrollTypesMask = .all
-        }
         addGestureRecognizer(scrollPan)
 
         let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
@@ -69,10 +73,19 @@ final class MetalCanvasUIView: UIView, UIKeyInput {
         longPress.allowableMovement = 12
         addGestureRecognizer(longPress)
 
-        if #available(iOS 13.4, *) {
-            let hover = UIHoverGestureRecognizer(target: self, action: #selector(handleHover(_:)))
-            addGestureRecognizer(hover)
+        // GameController forwards physical button and wheel events directly.
+        let touchGestures: [UIGestureRecognizer] = [singleTap, twoFingerTap, threeFingerTap, dragPan, scrollPan, longPress]
+        for gesture in touchGestures {
+            gesture.allowedTouchTypes = [
+                NSNumber(value: UITouch.TouchType.direct.rawValue),
+                NSNumber(value: UITouch.TouchType.pencil.rawValue),
+            ]
         }
+        let hover = UIHoverGestureRecognizer(target: self, action: #selector(handleHover(_:)))
+        addGestureRecognizer(hover)
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(pauseDisplay(_:)), name: UIApplication.didEnterBackgroundNotification, object: nil)
+        center.addObserver(self, selector: #selector(resumeDisplay(_:)), name: UIApplication.didBecomeActiveNotification, object: nil)
     }
 
     override func didMoveToWindow() {
@@ -82,6 +95,25 @@ final class MetalCanvasUIView: UIView, UIKeyInput {
             WinIOSBridge.shared.bindMetalLayer(metalLayer)
         } else {
             WinIOSBridge.shared.unbindMetalLayer(metalLayer)
+        }
+        updateHardwareInput()
+    }
+
+    private func updateHardwareInput() {
+        if hardwareInputEnabled && window != nil {
+            GuestHardwareInput.shared.activate(self)
+        } else {
+            GuestHardwareInput.shared.deactivate(self)
+        }
+    }
+
+    @objc private func pauseDisplay(_ notification: Notification) {
+        WinIOSBridge.shared.unbindMetalLayer(metalLayer)
+    }
+
+    @objc private func resumeDisplay(_ notification: Notification) {
+        if window?.isKeyWindow == true {
+            WinIOSBridge.shared.bindMetalLayer(metalLayer)
         }
     }
 
@@ -102,24 +134,17 @@ final class MetalCanvasUIView: UIView, UIKeyInput {
         }
     }
 
-    private func normalizedPoint(for pt: CGPoint) -> (Double, Double) {
-        let bw = max(1.0, bounds.width)
-        let bh = max(1.0, bounds.height)
-        let fbW = Double(WinIOSBridge.shared.framebufferWidth)
-        let fbH = Double(WinIOSBridge.shared.framebufferHeight)
+    private var guestRect: CGRect {
+        let frame = WinIOSBridge.shared.framebufferSize
+        guard frame.width > 0, frame.height > 0 else { return bounds }
+        let scale = min(bounds.width / frame.width, bounds.height / frame.height)
+        let width = frame.width * scale
+        let height = frame.height * scale
+        return CGRect(x: bounds.midX - width / 2, y: bounds.midY - height / 2, width: width, height: height)
+    }
 
-        var rect = bounds
-        if fbW > 0 && fbH > 0 {
-            let viewAspect = Double(bw / bh)
-            let fbAspect = fbW / fbH
-            if viewAspect > fbAspect {
-                let fittedW = CGFloat(Double(bh) * fbAspect)
-                rect = CGRect(x: (bw - fittedW) * 0.5, y: 0, width: fittedW, height: bh)
-            } else {
-                let fittedH = CGFloat(Double(bw) / fbAspect)
-                rect = CGRect(x: 0, y: (bh - fittedH) * 0.5, width: bw, height: fittedH)
-            }
-        }
+    private func normalizedPoint(for pt: CGPoint, in display: CGRect? = nil) -> (Double, Double) {
+        let rect = display ?? guestRect
         let nx = min(1.0, max(0.0, Double((pt.x - rect.minX) / max(1.0, rect.width))))
         let ny = min(1.0, max(0.0, Double((pt.y - rect.minY) / max(1.0, rect.height))))
         return (nx, ny)
@@ -227,14 +252,31 @@ final class MetalCanvasUIView: UIView, UIKeyInput {
     }
 
     @objc private func handleHover(_ gr: UIHoverGestureRecognizer) {
-        let (nx, ny) = normalizedPoint(for: gr.location(in: self))
-        PointerController.shared.moveAbsolute(x: nx, y: ny, extraButtons: activeDragButtons)
+        let input = GuestHardwareInput.shared
+        guard gr.state == .began || gr.state == .changed else {
+            input.pointerLeft(self)
+            return
+        }
+        let point = gr.location(in: self)
+        let rect = guestRect
+        let (x, y) = normalizedPoint(for: point, in: rect)
+        input.movePointer(in: self, x: x, y: y, inside: rect.contains(point))
     }
 
     // MARK: - Software & Hardware Keyboard (USB HID Page 0x07)
 
     override var canBecomeFirstResponder: Bool { true }
     var hasText: Bool { true }
+
+    func setSoftwareKeyboardVisible(_ visible: Bool) {
+        guard wantsSoftwareKeyboard != visible else { return }
+        wantsSoftwareKeyboard = visible
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.window != nil, self.wantsSoftwareKeyboard == visible else { return }
+            if visible { _ = self.becomeFirstResponder() }
+            else { _ = self.resignFirstResponder() }
+        }
+    }
 
     func insertText(_ text: String) {
         for ch in text {
@@ -247,35 +289,39 @@ final class MetalCanvasUIView: UIView, UIKeyInput {
     }
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        var handled = false
-        for press in presses {
-            if let key = press.key {
-                let code = key.keyCode.rawValue
-                if code >= 0x04 && code <= 0xe7 {
-                    WinIOSBridge.shared.sendKeyHid(UInt8(code), down: true)
-                    handled = true
-                }
-            }
-        }
-        if !handled { super.pressesBegan(presses, with: event) }
+        let unhandled = forwardKeys(presses, down: true)
+        if !unhandled.isEmpty { super.pressesBegan(unhandled, with: event) }
     }
 
     override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        var handled = false
-        for press in presses {
-            if let key = press.key {
-                let code = key.keyCode.rawValue
-                if code >= 0x04 && code <= 0xe7 {
-                    WinIOSBridge.shared.sendKeyHid(UInt8(code), down: false)
-                    handled = true
-                }
-            }
-        }
-        if !handled { super.pressesEnded(presses, with: event) }
+        let unhandled = forwardKeys(presses, down: false)
+        if !unhandled.isEmpty { super.pressesEnded(unhandled, with: event) }
     }
 
     override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        pressesEnded(presses, with: event)
+        let unhandled = forwardKeys(presses, down: false)
+        if !unhandled.isEmpty { super.pressesCancelled(unhandled, with: event) }
+    }
+
+    private func forwardKeys(_ presses: Set<UIPress>, down: Bool) -> Set<UIPress> {
+        guard hardwareInputEnabled else { return presses }
+        var usages: [UInt8] = []
+        var unhandled: Set<UIPress> = []
+        for press in presses {
+            if let code = press.key?.keyCode.rawValue, (0x04...0xe7).contains(code) {
+                usages.append(UInt8(code))
+            } else {
+                unhandled.insert(press)
+            }
+        }
+        usages.sort {
+            let left = $0 >= 0xe0, right = $1 >= 0xe0
+            return left == right ? $0 < $1 : (down ? left : right)
+        }
+        for usage in usages {
+            GuestHardwareInput.shared.handleUIKitKey(usage, down: down, in: self)
+        }
+        return unhandled
     }
 
     private func sendCharacterAsHID(_ ch: Character) {
@@ -319,6 +365,8 @@ struct MetalDisplayView: UIViewRepresentable {
     @Binding var trackpadMode: Bool
     @Binding var rightClickArmed: Bool
     @Binding var keyboardVisible: Bool
+    var hardwareInputEnabled: Bool
+    var onControlsShortcut: () -> Void = {}
     var onThreeFingerTap: () -> Void
 
     func makeUIView(context: Context) -> MetalCanvasUIView {
@@ -334,10 +382,13 @@ struct MetalDisplayView: UIViewRepresentable {
         uiView.trackpadMode = trackpadMode
         uiView.rightClickArmed = rightClickArmed
         uiView.onThreeFingerTap = onThreeFingerTap
-        if keyboardVisible && !uiView.isFirstResponder {
-            DispatchQueue.main.async { _ = uiView.becomeFirstResponder() }
-        } else if !keyboardVisible && uiView.isFirstResponder {
-            DispatchQueue.main.async { _ = uiView.resignFirstResponder() }
-        }
+        uiView.onControlsShortcut = onControlsShortcut
+        uiView.hardwareInputEnabled = hardwareInputEnabled
+        uiView.setSoftwareKeyboardVisible(hardwareInputEnabled && keyboardVisible)
+    }
+
+    static func dismantleUIView(_ uiView: MetalCanvasUIView, coordinator: ()) {
+        uiView.hardwareInputEnabled = false
+        WinIOSBridge.shared.unbindMetalLayer(uiView.metalLayer)
     }
 }

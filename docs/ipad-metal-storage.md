@@ -28,6 +28,14 @@ make -j4 ios-lib
 
 Direct3D 11은 실험적입니다. VirtIO 큐, 펜스, 스캔아웃 전환에는 호스트 테스트가 있습니다. 실제 iPad에서 드라이버 초기화와 GPU 셰이더 결과를 확인하는 단계가 남아 있습니다.
 
+## 블루투스 입력과 전체화면
+
+1. iPad의 **설정 → Bluetooth**에서 키보드와 마우스를 페어링한 뒤 Windows를 시작합니다. 키보드는 Windows로 HID 키를 전달합니다. 마우스 커서를 Windows 화면 위로 옮기면 이동, 왼쪽·오른쪽·가운데 클릭, 세로 스크롤을 전달합니다. [Apple Game Controller 키보드](https://developer.apple.com/documentation/gamecontroller/gckeyboard) · [Apple Game Controller 마우스](https://developer.apple.com/documentation/gamecontroller/gcmouse)
+2. 상단에서 **Full Screen**을 선택합니다. 화면 비율은 유지하면서 Windows 화면이 앱 영역 전체를 사용합니다.
+3. **Hide UI**는 상단 조작 바까지 숨깁니다. 화면을 세 손가락으로 탭하거나 키보드에서 **Ctrl+Alt+Esc**를 눌러 조작 바를 다시 표시합니다. **Exit Full Screen**을 누르면 일반 화면으로 돌아갑니다.
+
+Metal은 VirtIO 화면 또는 커서의 상태가 바뀌거나 표시 영역이 달라졌을 때 프레임을 다시 제출합니다. 커서만 움직일 때는 이미 복사한 게스트 화면 텍스처를 재사용합니다. 진단 PNG는 새 프레임이 표시됐을 때 저장하며, PNG 인코딩 중에도 화면 크기 조회와 입력을 계속 처리할 수 있습니다.
+
 ## 게스트 RAM 선택
 
 | 모드 | 동작 |
@@ -42,6 +50,8 @@ Direct3D 11은 실험적입니다. VirtIO 큐, 펜스, 스캔아웃 전환에는
 
 ## 테스트 및 출처
 
-`make test-ipad`는 모의 GPU 백엔드로 VirtIO 명령과 스캔아웃을 확인하고, 디스크 RAM 매핑의 실패 복구를 확인합니다. macOS와 Linux에서 실행할 수 있습니다. GitHub Actions의 **Verify WindowsiOS iPad build**는 macOS에서 이 테스트와 서명 없는 iOS 앱 빌드를 실행합니다.
+`make test-ipad`는 모의 GPU 백엔드로 VirtIO 명령, 스캔아웃, 펜스와 커서 갱신을 확인하고, 디스크 RAM 매핑의 실패 복구를 확인합니다. macOS와 Linux에서 실행할 수 있습니다. GitHub Actions의 **Build WindowsiOS for iPad**는 `main`에 푸시할 때마다 테스트와 Xcode Release 빌드를 실행합니다. 수동으로도 실행할 수 있습니다.
+
+빌드가 성공하면 **WindowsiOS-iPad** 아티팩트에서 미서명 `WindowsiOS-iPad-unsigned.ipa`, 드라이버 ISO, SHA-256 파일을 받습니다. 실기기에 설치하려면 개발 서명이 필요합니다. [GitHub Actions 빌드 아티팩트](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts)
 
 VirtIO GPU 및 RAM 파일 구현은 HengeWindows의 코드를 WindowsiOS의 PCIe 장치, 실행 수명 주기 및 화면 출력에 맞춰 이식했습니다. [HengeWindows 소스](https://github.com/jsuooo/HengeWindows) · [라이선스 고지](../THIRD_PARTY_NOTICES.md)

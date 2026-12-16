@@ -165,9 +165,9 @@ uint64_t hv_winvm_display_frames(void) {
 int hv_winvm_save_png(const char *path) {
     os_unfair_lock_lock(&display_lock);
     HvFbDisplay *fb = atomic_load_explicit(&display_fb, memory_order_acquire);
-    int result = hv_fb_save_png(fb, path);
+    void *image = hv_fb_copy_image(fb);
     os_unfair_lock_unlock(&display_lock);
-    return result;
+    return hv_fb_write_png(image, path);
 }
 
 int hv_winvm_uses_storage_ram(void) { return atomic_load(&storage_ram_active); }

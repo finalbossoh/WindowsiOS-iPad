@@ -28,6 +28,7 @@ static NSString *const kDirect3DEnabled = @"winios.direct3DEnabled";
     int _configuredCPUs;
     CAMetalLayer *__weak _pendingLayer;
     uint64_t _diagTickCount;
+    uint64_t _lastScreenshotFrames;
     uint64_t _lastMachTicks;
     uint64_t _lastWfiTicks;
     double _lastWfiIdlePct;
@@ -218,15 +219,17 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
 }
 
 - (uint32_t)framebufferWidth {
-    uint32_t w = 0, h = 0;
-    if (_vmRunning && hv_winvm_display_size(&w, &h) == 0) return w;
-    return 0;
+    return (uint32_t)self.framebufferSize.width;
 }
 
 - (uint32_t)framebufferHeight {
+    return (uint32_t)self.framebufferSize.height;
+}
+
+- (CGSize)framebufferSize {
     uint32_t w = 0, h = 0;
-    if (_vmRunning && hv_winvm_display_size(&w, &h) == 0) return h;
-    return 0;
+    if (_vmRunning && hv_winvm_display_size(&w, &h) == 0) return CGSizeMake(w, h);
+    return CGSizeZero;
 }
 
 - (uint64_t)presentedFrames {
@@ -495,6 +498,7 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     _vmRunning = YES;
     _bootStartTime = CFAbsoluteTimeGetCurrent();
     _diagTickCount = 0;
+    _lastScreenshotFrames = 0;
     _lastMachTicks = mach_absolute_time();
     _lastWfiTicks = 0;
     _lastWfiIdlePct = 0.0;
@@ -543,12 +547,15 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
             hv_winvm_flush_disks();
         }
         double uptime = CFAbsoluteTimeGetCurrent() - _bootStartTime;
-        if (uptime <= 240.0 || getenv("WINIOS_ALWAYS_SCREENSHOT") != NULL) {
+        BOOL forceScreenshot = getenv("WINIOS_ALWAYS_SCREENSHOT") != NULL;
+        uint64_t frames = self.presentedFrames;
+        if (forceScreenshot || (uptime <= 240.0 && frames != _lastScreenshotFrames)) {
             NSString *docs = [self documentsPath];
             NSString *tmpPng = [docs stringByAppendingPathComponent:@"latest_screen.png.tmp"];
             NSString *dstPng = [docs stringByAppendingPathComponent:@"latest_screen.png"];
-            if (hv_winvm_save_png(tmpPng.fileSystemRepresentation) == 0) {
-                rename(tmpPng.fileSystemRepresentation, dstPng.fileSystemRepresentation);
+            if (hv_winvm_save_png(tmpPng.fileSystemRepresentation) == 0 &&
+                rename(tmpPng.fileSystemRepresentation, dstPng.fileSystemRepresentation) == 0) {
+                _lastScreenshotFrames = frames;
             }
         }
     }
@@ -560,7 +567,8 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     NSString *statusFile = [docs stringByAppendingPathComponent:@"boot_status.txt"];
     BOOL running = _vmRunning;
     double uptime = running ? (CFAbsoluteTimeGetCurrent() - _bootStartTime) : 0.0;
-    uint32_t w = [self framebufferWidth], h = [self framebufferHeight];
+    CGSize framebuffer = self.framebufferSize;
+    uint32_t w = (uint32_t)framebuffer.width, h = (uint32_t)framebuffer.height;
     uint64_t frames = [self presentedFrames];
 
     int kbdReady = 0, tabReady = 0;

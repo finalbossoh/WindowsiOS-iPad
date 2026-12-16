@@ -8,19 +8,26 @@
 
 #import <AVFoundation/AVFoundation.h>
 #import <UIKit/UIKit.h>
+#include <errno.h>
 #include <mach/mach_time.h>
 #include <os/lock.h>
+#include <stdatomic.h>
 #include <sys/stat.h>
 
 static WinIOSBridge *s_shared_bridge = nil;
 static NSString *const kGuestMemoryMode = @"winios.guestMemoryMode";
 static NSString *const kDirect3DEnabled = @"winios.direct3DEnabled";
 
+static BOOL regularFileAtPath(NSString *path, unsigned long long minBytes) {
+    NSDictionary *attributes = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil];
+    return [attributes[NSFileType] isEqualToString:NSFileTypeRegular] && attributes.fileSize >= minBytes;
+}
+
 @interface WinIOSBridge () {
-    BOOL _vmRunning;
+    atomic_bool _vmRunning;
+    BOOL _starting;
     BOOL _unpacking;
     double _unpackProgress;
-    NSString *_vmStatus;
     dispatch_queue_t _diagQueue;
     dispatch_source_t _diagTimer;
     CFAbsoluteTime _bootStartTime;
@@ -39,8 +46,12 @@ static NSString *const kDirect3DEnabled = @"winios.direct3DEnabled";
     NSInteger _hingeStatus;
     double _hingeAngleDegrees;
 }
+@property (atomic, copy) NSString *bootStatus;
 - (void)handleVMExitWithReason:(NSString *)reason;
 - (void)updateUnpackProgress:(double)frac;
+- (NSArray<NSString *> *)missingBootFilesInDirectory:(NSString *)dir;
+- (void)reportBootStatus:(NSString *)status;
+- (void)finishStartingVMWithLayer:(nullable CAMetalLayer *)initialLayer;
 - (void)startDiagTimer;
 - (void)stopDiagTimer;
 @end
@@ -83,7 +94,8 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
 
 - (instancetype)init {
     if ((self = [super init])) {
-        _vmStatus = @"Idle";
+        _bootStatus = @"Ready to boot Windows";
+        atomic_init(&_vmRunning, false);
         _metricsLock = OS_UNFAIR_LOCK_INIT;
         _screenSizePts = CGSizeZero;
         _screenScale = 3.0;
@@ -202,6 +214,10 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     return _vmRunning;
 }
 
+- (BOOL)isStarting {
+    return _starting;
+}
+
 - (BOOL)isUnpacking {
     return _unpacking;
 }
@@ -215,7 +231,7 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
 }
 
 - (NSString *)vmStatusText {
-    return _vmStatus;
+    return self.bootStatus;
 }
 
 - (uint32_t)framebufferWidth {
@@ -269,10 +285,10 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     NSString *docs = [self documentsPath];
     NSString *win11Dir = [docs stringByAppendingPathComponent:@"Machines/Win11"];
     NSFileManager *fm = [NSFileManager defaultManager];
-    if ([fm fileExistsAtPath:[win11Dir stringByAppendingPathComponent:@"code.fd"]]) {
+    if (![self missingBootFilesInDirectory:win11Dir].count) {
         return win11Dir;
     }
-    if ([fm fileExistsAtPath:[docs stringByAppendingPathComponent:@"code.fd"]]) {
+    if (![self missingBootFilesInDirectory:docs].count) {
         return docs;
     }
     [fm createDirectoryAtPath:win11Dir withIntermediateDirectories:YES attributes:nil error:nil];
@@ -280,31 +296,36 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
 }
 
 - (BOOL)hasRawDiskImageAt:(NSString *)dir {
-    NSString *raw = [dir stringByAppendingPathComponent:@"windows11.img"];
-    NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:raw error:nil];
-    return attrs && [attrs fileSize] >= (64ull << 20);
+    return regularFileAtPath([dir stringByAppendingPathComponent:@"windows11.img"], 64ull << 20);
 }
 
-- (BOOL)needsSparseUnpack {
-    NSString *dir = [self machineDirectory];
-    NSString *sparse = [dir stringByAppendingPathComponent:@"windows11.hvsparse"];
-    return [[NSFileManager defaultManager] fileExistsAtPath:sparse];
+- (NSArray<NSString *> *)missingBootFilesInDirectory:(NSString *)dir {
+    NSMutableArray<NSString *> *missing = [NSMutableArray array];
+    for (NSString *name in @[@"code.fd", @"vars.fd"]) {
+        if (!regularFileAtPath([dir stringByAppendingPathComponent:name], 1)) {
+            [missing addObject:name];
+        }
+    }
+    if (![self hasRawDiskImageAt:dir] &&
+        !regularFileAtPath([dir stringByAppendingPathComponent:@"windows11.hvsparse"], 32)) {
+        [missing addObject:@"windows11.img (or windows11.hvsparse)"];
+    }
+    return missing;
 }
 
 - (BOOL)hasProvisionedMachine {
-    NSString *dir = [self machineDirectory];
-    NSFileManager *fm = [NSFileManager defaultManager];
-    if (![fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"code.fd"]]) return NO;
-    if (![fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"vars.fd"]]) return NO;
-    return [self hasRawDiskImageAt:dir] || [self needsSparseUnpack];
+    return [self missingBootFilesInDirectory:[self machineDirectory]].count == 0;
 }
 
 - (void)updateUnpackProgress:(double)frac {
+    if (!_unpacking) return;
     _unpackProgress = frac;
-    _vmStatus = [NSString stringWithFormat:@"Unpacking Windows 11 NVMe image (%.0f%%)...", frac * 100.0];
-    dispatch_async(_diagQueue, ^{
-        [self writeDiagnosticsSnapshot];
-    });
+    [self reportBootStatus:[NSString stringWithFormat:@"Unpacking Windows 11 disk (%.0f%%)…", frac * 100.0]];
+}
+
+- (void)reportBootStatus:(NSString *)status {
+    self.bootStatus = status;
+    dispatch_async(_diagQueue, ^{ [self writeDiagnosticsSnapshot]; });
     [self notifyChanged];
 }
 
@@ -337,8 +358,7 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
 }
 
 - (BOOL)direct3DEnabled {
-    NSNumber *value = [[NSUserDefaults standardUserDefaults] objectForKey:kDirect3DEnabled];
-    return value ? value.boolValue : YES;
+    return [[NSUserDefaults standardUserDefaults] boolForKey:kDirect3DEnabled];
 }
 
 - (void)setDirect3DEnabled:(BOOL)enabled {
@@ -353,32 +373,30 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
 
 - (void)prepareAndStartWithLayer:(nullable CAMetalLayer *)layer {
     if (layer) _pendingLayer = layer;
-    if (_vmRunning || _unpacking) return;
+    if (_vmRunning || _starting || _unpacking) return;
+
+    NSString *dir = [self machineDirectory];
+    NSArray<NSString *> *missing = [self missingBootFilesInDirectory:dir];
+    if (missing.count) {
+        NSString *appName = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleDisplayName"] ?: @"WindowsiOS";
+        NSString *folder = [dir isEqualToString:[self documentsPath]] ?
+            appName : [appName stringByAppendingPathComponent:@"Machines/Win11"];
+        [self reportBootStatus:[NSString stringWithFormat:@"Add %@ to %@ in the Files app, then try again.",
+                               [missing componentsJoinedByString:@", "], folder]];
+        return;
+    }
 
     if (!self.isJITLive) {
         [self tryAcquireJIT:YES];
         if (!self.isJITLive) {
-            _vmStatus = @"Waiting for TXM JIT (attach StikDebug or launch_on_duo.sh)";
-            dispatch_async(_diagQueue, ^{ [self writeDiagnosticsSnapshot]; });
-            [self notifyChanged];
+            [self reportBootStatus:@"JIT is required. Tap Enable JIT to open StikDebug, then return to WindowsiOS."];
             return;
         }
     }
 
-    if (![self hasProvisionedMachine]) {
-        _vmStatus = @"Place code.fd, vars.fd, and windows11.hvsparse in Documents/Machines/Win11";
-        dispatch_async(_diagQueue, ^{ [self writeDiagnosticsSnapshot]; });
-        [self notifyChanged];
-        return;
-    }
-
-    NSString *dir = [self machineDirectory];
-    if ([self needsSparseUnpack]) {
+    if (![self hasRawDiskImageAt:dir]) {
         _unpacking = YES;
-        _unpackProgress = 0.0;
-        _vmStatus = @"Unpacking Windows 11 NVMe image (0%)...";
-        dispatch_async(_diagQueue, ^{ [self writeDiagnosticsSnapshot]; });
-        [self notifyChanged];
+        [self updateUnpackProgress:0.0];
 
         NSString *src = [dir stringByAppendingPathComponent:@"windows11.hvsparse"];
         NSString *dst = [dir stringByAppendingPathComponent:@"windows11.img"];
@@ -386,22 +404,23 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
 
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             unlink(tmpDst.fileSystemRepresentation);
-            unlink(dst.fileSystemRepresentation);
             UnpackCtx ctx = {.bridge = self, .lastUpdate = 0};
             int rc = hv_sparse_unpack(src.fileSystemRepresentation, tmpDst.fileSystemRepresentation, unpack_progress_cb, &ctx);
+            NSString *error = nil;
+            if (rc != 0 || !regularFileAtPath(tmpDst, 64ull << 20)) {
+                error = @"Could not unpack windows11.hvsparse. Check that the file finished copying and that the device has free storage.";
+            } else if (rename(tmpDst.fileSystemRepresentation, dst.fileSystemRepresentation) != 0) {
+                error = [NSString stringWithFormat:@"Could not save windows11.img (%s).", strerror(errno)];
+            }
+            if (error) unlink(tmpDst.fileSystemRepresentation);
+            else unlink(src.fileSystemRepresentation);
             dispatch_async(dispatch_get_main_queue(), ^{
                 self->_unpacking = NO;
-                if (rc == 0) {
-                    unlink(dst.fileSystemRepresentation);
-                    rename(tmpDst.fileSystemRepresentation, dst.fileSystemRepresentation);
-                    unlink(src.fileSystemRepresentation);
+                if (error) {
+                    [self reportBootStatus:error];
+                } else {
                     self->_unpackProgress = 1.0;
                     [self startConfiguredVMInDirectory:dir];
-                } else {
-                    unlink(tmpDst.fileSystemRepresentation);
-                    self->_vmStatus = @"Error: failed to unpack windows11.hvsparse";
-                    dispatch_async(self->_diagQueue, ^{ [self writeDiagnosticsSnapshot]; });
-                    [self notifyChanged];
                 }
             });
         });
@@ -412,13 +431,12 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
 }
 
 - (void)startConfiguredVMInDirectory:(NSString *)dir {
-    if (_vmRunning) return;
+    if (_vmRunning || _starting) return;
     [self configureAudioSessionAndMicPermission];
 
     WinIosDualMapping jit = winios_jit_mapping();
     if (!jit.rx_addr || !jit.rw_addr) {
-        _vmStatus = @"Error: JIT region missing";
-        [self notifyChanged];
+        [self reportBootStatus:@"Could not start Windows. The JIT region is unavailable."];
         return;
     }
 
@@ -458,40 +476,45 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
 
     _configuredRamMB = ramMB;
     _configuredCPUs = 4;
+    const int cpuCount = _configuredCPUs;
+    CAMetalLayer *initialLayer = _pendingLayer;
+    hv_winvm_set_display_layer((__bridge void *)initialLayer);
+    _starting = YES;
+    [self reportBootStatus:@"Starting Windows 11… Preparing guest memory and devices."];
 
-    HvWinVmConfig cfg = {
-        .code_fd = codePath.fileSystemRepresentation,
-        .vars_fd = varsPath.fileSystemRepresentation,
-        .disk0 = diskPath.fileSystemRepresentation,
-        .disk1 = NULL,
-        .share_dir = sharedDir.fileSystemRepresentation,
-        .share_sock = shareSock.fileSystemRepresentation,
-        .ncpus = _configuredCPUs,
-        .ram_mb = _configuredRamMB,
-        .jit_bytes = jit.size,
-        .jit_rx = jit.rx_addr,
-        .jit_rw = jit.rw_addr,
-        .prealloc_ram = preallocRam,
-        .no_net = 0,
-        .enable_sound = 1,
-        .log = 0,
-        .stats_interval = 0,
-        .ram_directory = ramDirectory.fileSystemRepresentation,
-        .available_mem_bytes = available,
-        .ram_mode = ramMode,
-        .gpu_frameworks = frameworks.fileSystemRepresentation,
-    };
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        HvWinVmConfig cfg = {
+            .code_fd = codePath.fileSystemRepresentation,
+            .vars_fd = varsPath.fileSystemRepresentation,
+            .disk0 = diskPath.fileSystemRepresentation,
+            .share_dir = sharedDir.fileSystemRepresentation,
+            .share_sock = shareSock.fileSystemRepresentation,
+            .ncpus = cpuCount,
+            .ram_mb = ramMB,
+            .jit_bytes = jit.size,
+            .jit_rx = jit.rx_addr,
+            .jit_rw = jit.rw_addr,
+            .prealloc_ram = preallocRam,
+            .enable_sound = 1,
+            .ram_directory = ramDirectory.fileSystemRepresentation,
+            .available_mem_bytes = available,
+            .ram_mode = ramMode,
+            .gpu_frameworks = frameworks.fileSystemRepresentation,
+        };
+        char details[512] = {0};
+        BOOL created = hv_winvm_create(&cfg, details, sizeof details) == 0;
+        NSString *error = created ? nil : [NSString stringWithFormat:@"Could not start Windows. %s", details];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->_starting = NO;
+            if (error) [self reportBootStatus:error];
+            else [self finishStartingVMWithLayer:initialLayer];
+        });
+    });
+}
 
-    char err[256] = {0};
-    if (hv_winvm_create(&cfg, err, sizeof err) != 0) {
-        _vmStatus = [NSString stringWithFormat:@"VM create failed: %s", err];
-        dispatch_async(_diagQueue, ^{ [self writeDiagnosticsSnapshot]; });
-        [self notifyChanged];
-        return;
-    }
-
+- (void)finishStartingVMWithLayer:(nullable CAMetalLayer *)initialLayer {
     CAMetalLayer *layer = _pendingLayer;
-    if (layer) {
+    if (layer != initialLayer) {
         hv_winvm_set_display_layer((__bridge void *)layer);
     }
 
@@ -504,15 +527,13 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     _lastWfiIdlePct = 0.0;
     NSString *ramSource = hv_winvm_uses_storage_ram() ? @"storage-backed RAM" : @"RAM";
     NSString *graphics = hv_winvm_metal_gpu_ready() ? @"VirtIO GPU / DXMT" : @"Metal framebuffer";
-    _vmStatus = [NSString stringWithFormat:@"Windows 11 ARM64 · %d vCPUs · %llu MiB %@ · %@",
-                 _configuredCPUs, _configuredRamMB, ramSource, graphics];
     [[UIApplication sharedApplication] setIdleTimerDisabled:YES];
 
     hv_winvm_start(1, vm_exit_trampoline);
 
     [self startDiagTimer];
-    dispatch_async(_diagQueue, ^{ [self writeDiagnosticsSnapshot]; });
-    [self notifyChanged];
+    [self reportBootStatus:[NSString stringWithFormat:@"Windows 11 ARM64 · %d vCPUs · %llu MiB %@ · %@",
+                            _configuredCPUs, _configuredRamMB, ramSource, graphics]];
 }
 
 - (void)startDiagTimer {
@@ -622,7 +643,7 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         @"hinge_angle_deg: %.1f\n"
         @"screen_pts: %.0fx%.0f @%.0fx\n",
         running ? @"true" : @"false",
-        _vmStatus ?: @"",
+        self.bootStatus ?: @"",
         self.isJITLive ? @"true" : @"false",
         self.jitStatusText ?: @"",
         uptime,
@@ -650,9 +671,7 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     _vmRunning = NO;
     [self stopDiagTimer];
     [[UIApplication sharedApplication] setIdleTimerDisabled:NO];
-    _vmStatus = [NSString stringWithFormat:@"Stopped (%@)", reason];
-    dispatch_async(_diagQueue, ^{ [self writeDiagnosticsSnapshot]; });
-    [self notifyChanged];
+    [self reportBootStatus:[NSString stringWithFormat:@"Stopped (%@)", reason]];
 }
 
 - (void)sendTabletNormalizedX:(double)x y:(double)y buttons:(uint8_t)buttons wheel:(int8_t)wheel {

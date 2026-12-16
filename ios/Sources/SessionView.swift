@@ -22,16 +22,20 @@ struct SessionView: View {
                 .frame(width: 0, height: 0)
                 .allowsHitTesting(false)
 
-                if laptopActive {
-                    surfaceLaptopClamshellLayout(geo: geo)
-                        .transition(.opacity)
-                } else {
-                    surfaceStudioOpenLayout(geo: geo)
-                        .transition(.opacity)
+                Group {
+                    if laptopActive {
+                        surfaceLaptopClamshellLayout(geo: geo)
+                            .transition(.opacity)
+                    } else {
+                        surfaceStudioOpenLayout(geo: geo)
+                            .transition(.opacity)
+                    }
                 }
+                .allowsHitTesting(vm.isVMRunning)
+                .accessibilityHidden(!vm.isVMRunning)
 
                 if !vm.isVMRunning {
-                    surfaceHeroBootOverlay(viewportSize: size, laptopActive: laptopActive)
+                    surfaceHeroBootOverlay(laptopActive: laptopActive)
                         .padding(20)
                         .frame(
                             maxWidth: .infinity,
@@ -39,6 +43,15 @@ struct SessionView: View {
                             alignment: .center
                         )
                         .frame(maxHeight: .infinity, alignment: laptopActive ? .top : .center)
+                } else if vm.controlBarVisible && vm.fbWidth == 0 {
+                    ProgressView("Waiting for the Windows display…")
+                        .tint(.white)
+                        .foregroundStyle(.white)
+                        .padding(14)
+                        .background(.black.opacity(0.8), in: RoundedRectangle(cornerRadius: 10))
+                        .frame(maxHeight: laptopActive ? size.height * 0.50 : .infinity)
+                        .frame(maxHeight: .infinity, alignment: laptopActive ? .top : .center)
+                        .allowsHitTesting(false)
                 }
             }
             .onChange(of: size) { _, newSize in
@@ -583,30 +596,30 @@ struct SessionView: View {
 
     // MARK: - 3. SURFACE_LAPTOP_ULTRA Boot / Portal Hero Overlay
 
-    private func surfaceHeroBootOverlay(viewportSize: CGSize, laptopActive: Bool) -> some View {
+    private func surfaceHeroBootOverlay(laptopActive: Bool) -> some View {
         VStack(spacing: laptopActive ? 11 : 16) {
             HStack(spacing: 9) {
                 WindowsLogoMark(size: laptopActive ? 14 : 17, color: .white)
-                Text("SURFACE LAPTOP ULTRA")
+                Text("Windows 11")
                     .font(.system(size: laptopActive ? 13.5 : 15.5, weight: .semibold, design: .monospaced))
                     .tracking(2.0)
                     .foregroundStyle(.white)
             }
 
-            Text("DEVICE_NAME = IPHONE_DUO_ARM64")
-                .font(.system(size: 10, weight: .regular, design: .monospaced))
-                .tracking(1.4)
-                .foregroundStyle(Color(red: 0.72, green: 0.82, blue: 1.0).opacity(0.65))
-
             Text(vm.vmStatusText)
                 .font(.system(size: 12, weight: .regular))
                 .foregroundStyle(.white.opacity(0.82))
                 .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
 
             if vm.isUnpacking {
                 ProgressView(value: vm.unpackProgress, total: 1.0)
                     .tint(.white)
                     .frame(maxWidth: 260)
+            } else if vm.isStarting {
+                ProgressView()
+                    .tint(.white)
+                    .accessibilityLabel("Starting Windows")
             }
 
             HStack(spacing: 14) {
@@ -627,7 +640,7 @@ struct SessionView: View {
                     .foregroundStyle(.white.opacity(0.60))
             }
 
-            if !vm.isUnpacking {
+            if !vm.isUnpacking && !vm.isStarting {
                 if UIDevice.current.userInterfaceIdiom == .pad {
                     Text("Guest memory · 4 GiB")
                         .font(.footnote)
@@ -661,6 +674,7 @@ struct SessionView: View {
                     }
 
                     Button {
+                        uiHaptic.impactOccurred()
                         vm.startOrRetry()
                     } label: {
                         Text(vm.isJITLive ? "BOOT WINDOWS 11" : "RETRY BOOT")
@@ -670,6 +684,7 @@ struct SessionView: View {
                             .padding(.horizontal, 16)
                             .padding(.vertical, 9)
                             .background(Color(red: 0.92, green: 0.95, blue: 1.0), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }

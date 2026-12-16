@@ -63,6 +63,7 @@ final class VMViewModel: ObservableObject {
     @Published var isJITLive: Bool = false
     @Published var isDebuggerAttached: Bool = false
     @Published var isVMRunning: Bool = false
+    @Published private(set) var isStarting: Bool = false
     @Published var isUnpacking: Bool = false
     @Published var unpackProgress: Double = 0
     @Published var jitStatusText: String = "Checking JIT..."
@@ -255,6 +256,7 @@ final class VMViewModel: ObservableObject {
             systemKeyboardVisible = false
         }
         isVMRunning = running
+        isStarting = b.isStarting
         isUnpacking = b.isUnpacking
         unpackProgress = b.unpackProgress
         jitStatusText = b.jitStatusText
@@ -275,7 +277,8 @@ final class VMViewModel: ObservableObject {
             _ = b.tryAcquireJIT(true)
         }
         syncFromBridge()
-        if b.isJITLive && !b.isVMRunning && !b.isUnpacking && b.hasProvisionedMachine() && !didAutoLaunchAttempt {
+        if b.isJITLive && !b.isVMRunning && !b.isStarting && !b.isUnpacking &&
+            !didAutoLaunchAttempt && b.hasProvisionedMachine() {
             didAutoLaunchAttempt = true
             b.prepareAndStart(with: nil)
             syncFromBridge()
@@ -283,8 +286,11 @@ final class VMViewModel: ObservableObject {
     }
 
     func startOrRetry() {
-        didAutoLaunchAttempt = true
-        WinIOSBridge.shared.prepareAndStart(with: nil)
+        let bridge = WinIOSBridge.shared
+        bridge.prepareAndStart(with: nil)
+        if bridge.isStarting || bridge.isUnpacking || bridge.isVMRunning {
+            didAutoLaunchAttempt = true
+        }
         syncFromBridge()
     }
 

@@ -20,6 +20,7 @@ typedef NS_ENUM(NSInteger, WinIOSGuestMemoryMode) {
 @property (nonatomic, readonly) BOOL isJITLive;
 @property (nonatomic, readonly) BOOL isDebuggerAttached;
 @property (nonatomic, readonly) BOOL isVMRunning;
+@property (nonatomic, readonly) BOOL isStarting;
 @property (nonatomic, readonly) BOOL isUnpacking;
 @property (nonatomic, readonly) double unpackProgress;
 @property (nonatomic, readonly) NSString *jitStatusText;
@@ -45,7 +46,6 @@ typedef NS_ENUM(NSInteger, WinIOSGuestMemoryMode) {
 - (BOOL)tryAcquireJIT:(BOOL)detachAfter;
 
 - (BOOL)hasProvisionedMachine;
-- (BOOL)needsSparseUnpack;
 - (void)prepareAndStartWithLayer:(nullable CAMetalLayer *)layer;
 - (void)bindMetalLayer:(nullable CAMetalLayer *)layer;
 - (void)unbindMetalLayer:(CAMetalLayer *)layer;

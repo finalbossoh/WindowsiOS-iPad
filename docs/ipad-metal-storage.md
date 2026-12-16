@@ -13,6 +13,8 @@ make -j4 ios-lib
 (cd ios && xcodegen generate && open WindowsiOS.xcodeproj)
 ```
 
+처음 부팅하기 전에 파일 앱의 **나의 iPad → Windows 11 → Machines → Win11**에 `code.fd`, `vars.fd`, `windows11.hvsparse` 또는 준비된 `windows11.img`를 넣고 JIT를 활성화합니다. Actions의 IPA에는 Windows 게스트 디스크와 UEFI 파일이 들어 있지 않습니다. 부팅 준비가 끝나지 않으면 이 화면에 필요한 파일이나 오류가 표시되고, 앱의 파일 폴더에 `boot_status.txt`도 저장됩니다. [Windows 디스크 준비](../README.md#building-provisioning--deploying)
+
 준비 스크립트는 SHA-256을 확인한 UTM v5.0.9-2 IPA에서 iOS 그래픽 프레임워크 여섯 개를 추출합니다. Xcode는 프레임워크와 라이선스를 앱에 포함하고 앱과 같은 서명으로 프레임워크를 서명합니다. 프레임워크 준비 없이 빌드하면 기본 Metal 프레임버퍼로 실행됩니다. [UTM v5.0.9-2](https://github.com/utmapp/UTM/releases/tag/v5.0.9-2)
 
 ## Windows에서 그래픽 가속 확인

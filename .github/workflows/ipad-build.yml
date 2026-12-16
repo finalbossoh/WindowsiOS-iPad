@@ -8,34 +8,45 @@ on:
       runner:
         description: macOS build runner
         type: choice
-        default: macos-26
+        default: macos-15-intel
         options:
-          - macos-26
           - macos-15-intel
+          - macos-26
 
 permissions:
   contents: read
 
 jobs:
   ipad:
-    runs-on: ${{ inputs.runner || 'macos-26' }}
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - name: Select Xcode 26 on the Intel runner
-        if: inputs.runner == 'macos-15-intel'
+        if: runner.arch == 'X64'
         run: echo 'DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer' >> "$GITHUB_ENV"
       - name: Verify VirtIO GPU and RAM mapping
         run: make test-ipad
-      - name: Prepare iOS libraries and graphics runtime
+      - name: Install build tools
+        run: brew install xcodegen meson ninja pkgconf
+      - name: Prepare the Metal runtime and Windows driver
         run: |
-          brew install xcodegen meson ninja pkgconf
           python3 -m venv build/directx-env
           build/directx-env/bin/python -m pip install -r ios/scripts/windows_directx_requirements.txt
           build/directx-env/bin/python ios/scripts/fetch_windows_directx.py
-          ./scripts/build_ios_deps.sh
+      - name: Build the iOS libraries
+        run: |
+          if ! ./scripts/build_ios_deps.sh; then
+            for log in work/ios_deps_build/*.log; do
+              test -f "$log" || continue
+              echo "::group::$(basename "$log")"
+              tail -n 100 "$log"
+              echo '::endgroup::'
+            done
+            exit 1
+          fi
           make -j4 ios-lib
       - name: Build the arm64 app
         working-directory: ios

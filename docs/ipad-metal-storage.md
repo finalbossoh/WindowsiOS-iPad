@@ -54,6 +54,8 @@ VirtIO GPU에 처리할 명령, 펜스 또는 리셋이 없으면 Metal 렌더�
 
 `make test-ipad`는 모의 GPU 백엔드로 VirtIO 명령, 스캔아웃, 펜스와 커서 갱신을 확인하고, 디스크 RAM 매핑의 실패 복구를 확인합니다. macOS와 Linux에서 실행할 수 있습니다. GitHub Actions의 **Build WindowsiOS for iPad**는 `main`에 푸시할 때마다 `macos-15-intel`에서 테스트와 iPad용 arm64 Xcode Release 빌드를 실행합니다. 수동 실행 시에는 `macos-26`도 선택할 수 있습니다.
 
+폴더블 기기의 힌지 감지 기능을 포함해 빌드하려면 Xcode 27.1 이상이 필요합니다. [Apple UIHingeInteraction](https://developer.apple.com/documentation/uikit/uihingeinteraction)
+
 빌드가 성공하면 **WindowsiOS-iPad** 아티팩트에서 미서명 `WindowsiOS-iPad-unsigned.ipa`, 드라이버 ISO, SHA-256 파일을 받습니다. 실기기에 설치하려면 개발 서명이 필요합니다. [GitHub Actions 빌드 아티팩트](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts)
 
 VirtIO GPU 및 RAM 파일 구현은 HengeWindows의 코드를 WindowsiOS의 PCIe 장치, 실행 수명 주기 및 화면 출력에 맞춰 이식했습니다. [HengeWindows 소스](https://github.com/jsuooo/HengeWindows) · [라이선스 고지](../THIRD_PARTY_NOTICES.md)

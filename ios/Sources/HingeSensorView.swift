@@ -169,6 +169,8 @@ final class HingeObserverViewController: UIViewController {
     }
 
     private func installHingeObserverIfAvailable() {
+        // The hinge interaction is declared in the iOS 27.1 SDK.
+        #if compiler(>=6.4)
         guard !didInstallHinge else { return }
         didInstallHinge = true
         guard NSClassFromString("UIHingeInteraction") != nil else { return }
@@ -187,6 +189,7 @@ final class HingeObserverViewController: UIViewController {
             }
             view.addInteraction(interaction)
         }
+        #endif
     }
 }
 

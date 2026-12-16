@@ -619,7 +619,18 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     uint64_t usbDelivered = 0;
     uint64_t jitUsedBytes = 0, jitCapBytes = 0, jitFullFlushes = 0, wfiTicks = 0;
     double wfiIdlePct = _lastWfiIdlePct;
+    NSString *gpuSnapshot = @"";
     if (running) {
+        HvVirtioGpuStats gpu;
+        int sampled = hv_winvm_gpu_stats(&gpu);
+        if (sampled > 0) {
+            gpuSnapshot = [NSString stringWithFormat:
+                @"gpu_device_status: 0x%02x\ngpu_control_requests: %llu\n"
+                @"gpu_last_command: 0x%04x\ngpu_pending_fences: %u\n",
+                gpu.device_status, (unsigned long long)gpu.control_requests, gpu.last_command, gpu.pending_fences];
+        } else if (sampled < 0) {
+            gpuSnapshot = @"gpu_stats: device busy\n";
+        }
         hv_winvm_usb_stats(&kbdReady, &tabReady, &usbDelivered);
         hv_winvm_engine_stats(&jitUsedBytes, &jitCapBytes, &jitFullFlushes, &wfiTicks);
         uint64_t nowMach = mach_absolute_time();
@@ -657,6 +668,7 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         @"wfi_idle_pct: %.1f\n"
         @"fb_size: %ux%u\n"
         @"frames_presented: %llu\n"
+        @"%@"
         @"usb_kbd_ready: %d\n"
         @"usb_tab_ready: %d\n"
         @"usb_delivered: %llu\n"
@@ -679,6 +691,7 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         wfiIdlePct,
         w, h,
         frames,
+        gpuSnapshot,
         kbdReady,
         tabReady,
         usbDelivered,

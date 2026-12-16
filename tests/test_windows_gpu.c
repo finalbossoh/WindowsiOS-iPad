@@ -449,8 +449,13 @@ int main(void) {
     w32(request + 40, 8);
     send(g, 0, 48, 4096);
     hv_virtio_gpu_revisions(g, &frame_revision, &cursor_revision);
-    assert(frame_revision == first_frame && used(0) == before);
+    /* Windows gets the unfenced command back while the host waits to draw. */
+    assert(frame_revision == first_frame && used(0) == before + 1 && r32(reply()) == 0x1100);
     assert(hv_virtio_gpu_frame_info(g, &frame) == -1);
+    HvVirtioGpuStats gpu_stats;
+    hv_virtio_gpu_get_stats(g, &gpu_stats);
+    assert(gpu_stats.control_requests > 0 && gpu_stats.device_status == 4 &&
+           gpu_stats.last_command == 0x104 && gpu_stats.pending_fences == 1);
     fake.done(fake.cookie, fake.ctx, fake.ring, fake.token);
     poll_device(g);
     hv_virtio_gpu_revisions(g, &frame_revision, &cursor_revision);

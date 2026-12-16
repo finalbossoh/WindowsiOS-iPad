@@ -32,6 +32,7 @@ typedef struct Pending {
     uint32_t context, ring;
     int done;
     int publish;
+    int reply;
     HvVirtqElem elem;
     uint8_t response[24];
 } Pending;
@@ -43,6 +44,8 @@ struct HvVirtioGpu {
     Resource resources[MAX_RES], *last_map;
     uint32_t contexts[MAX_CTX];
     uint64_t allocated, next_fence;
+    uint64_t control_requests;
+    uint32_t last_command;
     pthread_mutex_t fence_mu;
     Pending *pending, *pending_tail;
     unsigned pending_count;
@@ -220,11 +223,16 @@ static void retire(HvVirtioGpu *g) {
         }
         *link = p->next;
         g->pending_count--;
-        if (p->publish && p->token == g->publish_fence && u32(p->response) == OK)
-            publish_scanout(g);
+        if (p->publish && p->token == g->publish_fence) {
+            if (u32(p->response) == OK)
+                publish_scanout(g);
+            else
+                g->publish_fence = 0;
+        }
         /* Callbacks only touch the pending list, never VirtIO/device locks. */
         pthread_mutex_unlock(&g->fence_mu);
-        complete(g, &p->elem, p->response, 24);
+        if (p->reply)
+            complete(g, &p->elem, p->response, 24);
         free(p);
         pthread_mutex_lock(&g->fence_mu);
     }
@@ -240,7 +248,13 @@ static int defer_fence(HvVirtioGpu *g, const HvVirtqElem *e, const uint8_t *resp
     Pending *p = calloc(1, sizeof *p);
     if (!p)
         return -1;
-    p->elem = *e;
+    if (e) {
+        p->reply = 1;
+        p->elem = *e;
+        memcpy(p->response, response, 24);
+    } else {
+        w32(p->response, OK);
+    }
     p->context = ctx;
     p->ring = ring;
     p->token = ++g->next_fence;
@@ -249,7 +263,6 @@ static int defer_fence(HvVirtioGpu *g, const HvVirtqElem *e, const uint8_t *resp
         g->frame_ready = 0;
         g->publish_fence = p->token;
     }
-    memcpy(p->response, response, 24);
     pthread_mutex_lock(&g->fence_mu);
     if (g->pending_tail)
         g->pending_tail->next = p;
@@ -706,6 +719,8 @@ static void drain_queue(HvVirtio *v, int qi) {
         int scanout_changed = 0;
         if (popped > 0 && readable >= 24 && readable <= MAX_COMMAND &&
             hv_virtq_read(v, &e, 0, header, 24) == 24) {
+            g->control_requests++;
+            g->last_command = u32(header);
             memcpy(out, header, 24);
             w32(out + 4, u32(header + 4) & 3u);
             uint8_t local[512];
@@ -727,6 +742,7 @@ static void drain_queue(HvVirtio *v, int qi) {
             size = 24;
         }
         w32(out, status);
+        uint32_t flags = u32(header + 4);
         uint32_t ctx = u32(header + 16);
         int publish = 0;
         if (status == OK && scanout_changed) {
@@ -737,14 +753,19 @@ static void drain_queue(HvVirtio *v, int qi) {
             } else
                 publish_scanout(g);
         }
-        if (status == OK && context(g, ctx) && ((u32(header + 4) & 1) || publish)) {
-            uint32_t ring = (u32(header + 4) & 2) ? header[20] : 0;
+        if (status == OK && context(g, ctx) && (flags & 1)) {
+            uint32_t ring = (flags & 2) ? header[20] : 0;
             if (ring >= 64 || defer_fence(g, &e, out, ctx, ring, publish)) {
                 w32(out, OOM);
                 complete(g, &e, out, 24);
             }
-        } else
+        } else {
+            /* The host still needs to wait before sampling a new scanout. An
+             * unfenced guest command must not wait for that internal fence. */
             complete(g, &e, out, size);
+            if (publish)
+                defer_fence(g, NULL, NULL, ctx, 0, 1);
+        }
     }
 }
 static Resource *mapped_at(HvVirtioGpu *g, uint64_t off, unsigned size) {
@@ -936,6 +957,15 @@ int hv_virtio_gpu_frame_info(HvVirtioGpu *g, WinRamfb *f) {
 void hv_virtio_gpu_revisions(const HvVirtioGpu *g, uint64_t *scanout, uint64_t *cursor) {
     *scanout = g->scanout_revision;
     *cursor = g->cursor_revision;
+}
+
+void hv_virtio_gpu_get_stats(const HvVirtioGpu *g, HvVirtioGpuStats *stats) {
+    *stats = (HvVirtioGpuStats){
+        .control_requests = g->control_requests,
+        .device_status = g->vio.status,
+        .last_command = g->last_command,
+        .pending_fences = g->pending_count,
+    };
 }
 static int same_frame(HvVirtioGpu *g, const WinRamfb *expected) {
     WinRamfb f;

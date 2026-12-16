@@ -20,7 +20,6 @@
 #include "dispatch.h"
 #include "net_slirp.h"
 #include "share.h"
-#include "virtio_gpu.h"
 
 static HvMachine m;
 static HvCpu cpus[HV_MAX_CPUS];
@@ -183,6 +182,22 @@ int hv_winvm_save_png(const char *path) {
 int hv_winvm_uses_storage_ram(void) { return atomic_load(&storage_ram_active); }
 int hv_winvm_metal_gpu_ready(void) { return atomic_load(&metal_gpu_ready); }
 void hv_winvm_memory_pressure(void) { atomic_store(&ram_pressure, 1); }
+
+int hv_winvm_gpu_stats(HvVirtioGpuStats *stats) {
+    int result = 0;
+    os_unfair_lock_lock(&display_lock);
+    HvFbDisplay *fb = atomic_load_explicit(&display_fb, memory_order_acquire);
+    if (fb && fb->gpu) {
+        result = -1;
+        if (hv_dev_try_lock(fb->m)) {
+            hv_virtio_gpu_get_stats(fb->gpu, stats);
+            hv_dev_unlock(fb->m);
+            result = 1;
+        }
+    }
+    os_unfair_lock_unlock(&display_lock);
+    return result;
+}
 
 static void attach_metal_gpu(const char *frameworks) {
     if (!frameworks || !*frameworks || !board.fb) return;

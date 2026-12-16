@@ -6,6 +6,11 @@
 #include "virtio.h"
 #define HV_GPU_HOSTMEM_SIZE (UINT64_C(4) << 30)
 typedef struct HvVirtioGpu HvVirtioGpu;
+typedef struct HvVirtioGpuStats {
+    uint64_t control_requests;
+    uint32_t device_status, last_command;
+    unsigned pending_fences;
+} HvVirtioGpuStats;
 /* Takes ownership of backend on success. Call/poll/capture under dev_mu. */
 HvVirtioGpu *hv_virtio_gpu_create(HvMachine *, HvPcie *, WinGpuBackend *);
 /* Check and drain device work on CPU 0 with the device lock held. */
@@ -18,6 +23,7 @@ void hv_virtio_gpu_destroy_metal(HvVirtioGpu *);
 int hv_virtio_gpu_frame_info(HvVirtioGpu *, WinRamfb *);
 /* Read under the device lock. Pending fences do not advance the scanout revision. */
 void hv_virtio_gpu_revisions(const HvVirtioGpu *, uint64_t *scanout, uint64_t *cursor);
+void hv_virtio_gpu_get_stats(const HvVirtioGpu *, HvVirtioGpuStats *);
 int hv_virtio_gpu_frame_blit(HvVirtioGpu *, const WinRamfb *, void *, size_t, size_t);
 /* Borrowed until scanout changes or destruction; retain before unlocking. */
 void *hv_virtio_gpu_metal_texture(HvVirtioGpu *, const WinRamfb *);

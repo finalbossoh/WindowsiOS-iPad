@@ -7,6 +7,7 @@
 
 #include "winvirt.h"
 #include "ram_backing.h"
+#include "virtio_gpu.h"
 
 typedef struct HvWinVmConfig {
     const char *code_fd;      /* 64 MB EDK2 UEFI firmware (read-only) */
@@ -40,6 +41,8 @@ void hv_winvm_flush_disks(void);
 int hv_winvm_uses_storage_ram(void);
 void hv_winvm_memory_pressure(void);
 int hv_winvm_metal_gpu_ready(void);
+/* 1 if sampled, 0 if inactive, -1 if the guest device lock is busy. */
+int hv_winvm_gpu_stats(HvVirtioGpuStats *stats);
 
 /* Display & screenshot hooks (any thread) */
 void hv_winvm_set_display_layer(void *ca_metal_layer);

@@ -30,12 +30,24 @@ jobs:
       - name: Verify VirtIO GPU and RAM mapping
         run: make test-ipad
       - name: Install build tools
-        run: brew install xcodegen meson ninja pkgconf
-      - name: Prepare the Metal runtime and Windows driver
         run: |
-          python3 -m venv build/directx-env
-          build/directx-env/bin/python -m pip install -r ios/scripts/windows_directx_requirements.txt
-          build/directx-env/bin/python ios/scripts/fetch_windows_directx.py
+          tools="$RUNNER_TEMP/windowsios-tools"
+          mkdir -p "$tools"
+          curl -fL --retry 3 -o "$tools/xcodegen.zip" \
+            https://github.com/yonaskolb/XcodeGen/releases/download/2.49.0/xcodegen.zip
+          echo "ae5598b33a19ad1e23e775d6648f97375c3529c970905f489358a21055b65e53  $tools/xcodegen.zip" |
+            shasum -a 256 -c -
+          ditto -x -k "$tools/xcodegen.zip" "$tools"
+          test -x "$tools/xcodegen/bin/xcodegen"
+          echo "$tools/xcodegen/bin" >> "$GITHUB_PATH"
+          python3 -m venv "$tools/venv"
+          "$tools/venv/bin/python" -m pip install --only-binary=:all: meson==1.12.1 \
+            -r ios/scripts/windows_directx_requirements.txt
+          echo "$tools/venv/bin" >> "$GITHUB_PATH"
+          ninja --version
+          pkg-config --version
+      - name: Prepare the Metal runtime and Windows driver
+        run: python ios/scripts/fetch_windows_directx.py
       - name: Build the iOS libraries
         run: |
           if ! ./scripts/build_ios_deps.sh; then

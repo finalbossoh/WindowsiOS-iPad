@@ -9,6 +9,7 @@
 #include "virtio_gpu.h"
 
 void hv_virtio_gpu_poll_metal(HvVirtioGpu *gpu) {
+    if (!hv_virtio_gpu_has_work(gpu)) return;
     @autoreleasepool {
         hv_virtio_gpu_poll(gpu);
     }

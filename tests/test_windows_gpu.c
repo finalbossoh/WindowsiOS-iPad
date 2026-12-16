@@ -3,11 +3,15 @@
 #include "winvirt.h"
 #include <assert.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 static HvMachine machine;
+static HvCpu cpus[2];
+__thread HvCpu *hv_self;
+static atomic_uint wake_notifications;
 static uint8_t ram[1u << 20];
 static int irq_level, dma_writes;
 typedef struct {
@@ -18,6 +22,10 @@ typedef struct {
 } Window;
 static Window windows[8];
 static unsigned nwindow;
+void hv_machine_wake(HvMachine *m) {
+    assert(m == &machine);
+    atomic_fetch_add(&wake_notifications, 1);
+}
 void *hv_phys_ptr(HvMachine *m, uint64_t pa, uint64_t bytes) {
     (void)m;
     if (pa < WINVIRT_RAM_PA || pa - WINVIRT_RAM_PA > sizeof ram ||
@@ -75,7 +83,7 @@ typedef struct {
     uint32_t ctx, ring;
     uint64_t token;
     unsigned submitted, unrefs, resets, destroyed, released;
-    unsigned readbacks;
+    unsigned readbacks, polls;
     int delayed, force_readback;
 } Fake;
 static Fake fake;
@@ -200,7 +208,7 @@ static void release_texture(void *p, void *t) {
     assert(t == f);
     f->released++;
 }
-static void poll(void *p) { (void)p; }
+static void poll(void *p) { ((Fake *)p)->polls++; }
 static void reset(void *p) { ((Fake *)p)->resets++; }
 static void destroy(void *p) { ((Fake *)p)->destroyed++; }
 static WinGpuBackend backend(void) {
@@ -241,7 +249,7 @@ static void begin(uint32_t op, uint32_t ctx) {
     w32(request, op);
     w32(request + 16, ctx);
 }
-static void send(HvVirtioGpu *g, unsigned qi, unsigned bytes, unsigned writable) {
+static void queue_request(unsigned qi, unsigned bytes, unsigned writable) {
     unsigned seq = sequence[qi]++, head = (seq % 8) * 2;
     uint32_t src = 0x10000 + qi * 0x4000;
     memcpy(ram + src, request, bytes);
@@ -261,8 +269,19 @@ static void send(HvVirtioGpu *g, unsigned qi, unsigned bytes, unsigned writable)
     uint16_t h = (uint16_t)head, idx = (uint16_t)(seq + 1);
     memcpy(a + 4 + (seq % 16) * 2, &h, 2);
     memcpy(a + 2, &idx, 2);
+}
+static void kick(unsigned qi) {
     v->pci.bar_write(&v->pci, 4, 0x3000 + qi * 4, qi, 2);
-    hv_virtio_gpu_poll(g);
+}
+static void poll_device(HvVirtioGpu *g) {
+    assert(hv_self == machine.cpu);
+    if (hv_virtio_gpu_has_work(g))
+        hv_virtio_gpu_poll(g);
+}
+static void send(HvVirtioGpu *g, unsigned qi, unsigned bytes, unsigned writable) {
+    queue_request(qi, bytes, writable);
+    kick(qi);
+    poll_device(g);
 }
 static void ok(HvVirtioGpu *g, unsigned bytes) {
     send(g, 0, bytes, 4096);
@@ -283,6 +302,7 @@ static void *finish_thread(void *p) {
     return NULL;
 }
 int main(void) {
+    hv_self = machine.cpu = &cpus[0];
     machine.nram = 1;
     machine.ram[0] = (HvRam){.pa = WINVIRT_RAM_PA, .size = sizeof ram, .host = ram};
     HvPcie *bus = hv_pcie_create(&machine, NULL, WINVIRT_PCIE_ECAM_PA, WINVIRT_PCIE_ECAM_SZ,
@@ -310,11 +330,22 @@ int main(void) {
                             .avail = WINVIRT_RAM_PA + 0x2000 + q * 0x400,
                             .used = WINVIRT_RAM_PA + 0x3000 + q * 0x400};
     v->status = 4;
+    for (unsigned i = 0; i < 1000; i++)
+        poll_device(g);
+    assert(fake.polls == 0);
     begin(0x100, 0);
-    send(g, 0, 24, 4096);
+    queue_request(0, 24, 4096);
+    assert(hv_virtio_gpu_has_work(g));
+    poll_device(g);
+    assert(fake.polls == 1 && !hv_virtio_gpu_has_work(g) && !atomic_load(&wake_notifications));
     assert(r32(reply()) == 0x1101 && r32(reply() + 32) == 1280 && r32(reply() + 36) == 720);
     assert(irq_level && v->pci.bar_read(&v->pci, 4, 0x1000, 1) == 1 && !irq_level);
-    send(g, 0, sizeof request, 4096);
+    hv_self = &cpus[1];
+    queue_request(0, sizeof request, 4096);
+    kick(0);
+    assert(atomic_load(&wake_notifications) == 1);
+    hv_self = machine.cpu;
+    poll_device(g);
     assert(r32(reply()) == 0x1101 && r32(reply() + 32) == 1280 && r32(reply() + 36) == 720);
     begin(0x108, 0);
     send(g, 0, 32, 4096);
@@ -376,15 +407,19 @@ int main(void) {
     uint16_t before = used(0);
     send(g, 0, 40, 4096);
     assert(used(0) == before && fake.submitted == 1);
+    unsigned wakes_before_fence = atomic_load(&wake_notifications);
+    assert(hv_virtio_gpu_has_work(g));
     fake.done(fake.cookie, fake.ctx, 3, fake.token);
-    hv_virtio_gpu_poll(g);
-    assert(used(0) == before);
+    poll_device(g);
+    assert(used(0) == before && atomic_load(&wake_notifications) == wakes_before_fence);
     pthread_t t;
     assert(!pthread_create(&t, NULL, finish_thread, &fake));
     pthread_join(t, NULL);
-    hv_virtio_gpu_poll(g);
+    assert(atomic_load(&wake_notifications) == wakes_before_fence + 1);
+    poll_device(g);
     assert(used(0) == before + 1 && r32(reply()) == 0x1100 && r32(reply() + 4) == 3 &&
            r32(reply() + 8) == 0x23456789 && reply()[20] == 2);
+    assert(!hv_virtio_gpu_has_work(g));
     fake.delayed = 0;
     begin(0x10d, 0);
     w32(request + 32, 64);
@@ -417,7 +452,7 @@ int main(void) {
     assert(frame_revision == first_frame && used(0) == before);
     assert(hv_virtio_gpu_frame_info(g, &frame) == -1);
     fake.done(fake.cookie, fake.ctx, fake.ring, fake.token);
-    hv_virtio_gpu_poll(g);
+    poll_device(g);
     hv_virtio_gpu_revisions(g, &frame_revision, &cursor_revision);
     assert(frame_revision == first_frame + 1 && used(0) == before + 1);
     assert(hv_virtio_gpu_frame_info(g, &frame) == 1);
@@ -425,6 +460,14 @@ int main(void) {
     uint8_t pixels[64 * 64 * 4];
     assert(hv_virtio_gpu_frame_blit(g, &frame, pixels, sizeof pixels, 256));
     assert(r32(pixels + 36) == 0x7cab391e);
+    uint8_t aligned_pixels[64 * 512];
+    memset(aligned_pixels, 0xa5, sizeof aligned_pixels);
+    assert(hv_virtio_gpu_frame_blit(g, &frame, aligned_pixels, sizeof aligned_pixels, 512));
+    for (unsigned y = 0; y < 64; y++) {
+        assert(!memcmp(aligned_pixels + y * 512, pixels + y * 256, 256));
+        for (unsigned x = 256; x < 512; x++)
+            assert(aligned_pixels[y * 512 + x] == 0xa5);
+    }
     WinRamfb changed = frame;
     changed.width++;
     assert(!hv_virtio_gpu_frame_blit(g, &changed, pixels, sizeof pixels, 256));
@@ -544,14 +587,16 @@ int main(void) {
     fake.delayed = 1;
     send(g, 0, 40, 4096);
     v->pci.bar_write(&v->pci, 4, 0x14, 0, 1);
-    hv_virtio_gpu_poll(g);
+    assert(hv_virtio_gpu_has_work(g));
+    poll_device(g);
     assert(v->status == 0 && fake.resets == 1);
     fake.done(fake.cookie, fake.ctx, fake.ring, fake.token);
-    hv_virtio_gpu_poll(g);
+    assert(!hv_virtio_gpu_has_work(g));
+    poll_device(g);
     assert(!hv_virtio_gpu_frame_info(g, &frame));
     hv_virtio_gpu_destroy(g);
     assert(fake.destroyed == 1 && fake.unrefs == 3 && dma_writes > 0);
     free(bus);
-    puts("PASS: real VirtIO/PCI transport, Neptune capset, blob aperture/overlap/bounds, asynchronous "
-         "fences, scanout/cursor, reset and teardown");
+    puts("PASS: VirtIO/PCI transport, idle polling, wakeups, Neptune capset, blob aperture/bounds, "
+         "asynchronous fences, padded scanout, cursor, reset and teardown");
 }

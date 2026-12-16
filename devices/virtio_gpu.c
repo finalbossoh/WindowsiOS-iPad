@@ -196,13 +196,18 @@ static void complete(HvVirtioGpu *g, const HvVirtqElem *e, const void *data, uin
 }
 static void fence_done(void *cookie, uint32_t ctx, uint32_t ring, uint64_t token) {
     HvVirtioGpu *g = cookie;
+    HvMachine *m = g->vio.m;
+    int completed = 0;
     pthread_mutex_lock(&g->fence_mu);
     for (Pending *p = g->pending; p; p = p->next)
         if (p->token == token && p->context == ctx && p->ring == ring) {
+            completed = !p->done;
             p->done = 1;
             break;
         }
     pthread_mutex_unlock(&g->fence_mu);
+    if (completed && hv_self != m->cpu)
+        hv_machine_wake(m);
 }
 static void retire(HvVirtioGpu *g) {
     pthread_mutex_lock(&g->fence_mu);
@@ -801,8 +806,11 @@ static void perform_reset(HvVirtio *v) {
     memset(g->contexts, 0, sizeof g->contexts);
 }
 static void notify(HvVirtio *v, int qi) {
-    (void)v;
-    (void)qi; /* CPU 0 drains both rings in poll(). */
+    (void)qi;
+    /* CPU 0 owns the renderer. A doorbell from a secondary vCPU must reach it
+     * even when CPU 0 is waiting for an interrupt. */
+    if (hv_self != v->m->cpu)
+        hv_machine_wake(v->m);
 }
 static void reset(HvVirtio *v) { ((HvVirtioGpu *)v->dev)->reset_pending = 1; }
 static void config_write(HvVirtio *v, uint32_t off, uint64_t value, unsigned size) {
@@ -868,6 +876,17 @@ HvVirtioGpu *hv_virtio_gpu_create(HvMachine *m, HvPcie *p, WinGpuBackend *backen
     memset(backend, 0, sizeof *backend);
     return g;
 }
+int hv_virtio_gpu_has_work(HvVirtioGpu *g) {
+    if (!g)
+        return 0;
+    if (g->reset_pending || g->pending_count)
+        return 1;
+    /* Checking the ring index also notices entries published without a new
+     * doorbell, including a batch that filled the previous poll's budget. */
+    return (g->vio.status & 4) &&
+           (hv_virtq_has_available(&g->vio, 0) || hv_virtq_has_available(&g->vio, 1));
+}
+
 void hv_virtio_gpu_poll(HvVirtioGpu *g) {
     if (!g)
         return;

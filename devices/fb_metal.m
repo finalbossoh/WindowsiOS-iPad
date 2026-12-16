@@ -50,6 +50,9 @@ typedef struct {
     id<MTLCommandQueue> queue;
     id<MTLRenderPipelineState> pipeline;
     id<MTLTexture> texture;
+    id<MTLBuffer> scanoutUpload;
+    NSUInteger scanoutRowBytes;
+    BOOL textureForScanout;
     id<MTLTexture> cursorTexture;
     NSMutableData *scanoutCopy;
     dispatch_semaphore_t frameSlot;
@@ -143,6 +146,45 @@ static uint64_t quick_frame_hash(const uint8_t *px, uint32_t w, uint32_t h, uint
     return hash ? hash : 1;
 }
 
+- (void)prepareUploadTextureWithWidth:(NSUInteger)width
+                               height:(NSUInteger)height
+                               format:(MTLPixelFormat)format
+                           forScanout:(BOOL)forScanout {
+    if (texture.width == width && texture.height == height &&
+        texture.pixelFormat == format && textureForScanout == forScanout) return;
+
+    texture = nil;
+    scanoutUpload = nil;
+    scanoutRowBytes = 0;
+    scanoutCopy = nil;
+    textureForScanout = forScanout;
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+                                                                                  width:width
+                                                                                 height:height
+                                                                              mipmapped:NO];
+    desc.storageMode = MTLStorageModeShared;
+    desc.usage = MTLTextureUsageShaderRead;
+    NSUInteger alignment =
+        forScanout ? [device minimumLinearTextureAlignmentForPixelFormat:format] : 0;
+    if (alignment) {
+        NSUInteger row = ((width * 4 + alignment - 1) / alignment) * alignment;
+        if (row <= device.maxBufferLength / height) {
+            id<MTLBuffer> upload = [device newBufferWithLength:row * height
+                                                      options:MTLResourceStorageModeShared |
+                                                              MTLResourceCPUCacheModeWriteCombined];
+            desc.cpuCacheMode = upload.cpuCacheMode;
+            texture = [upload newTextureWithDescriptor:desc offset:0 bytesPerRow:row];
+            if (texture) {
+                scanoutUpload = upload;
+                scanoutRowBytes = row;
+                return;
+            }
+        }
+    }
+    desc.cpuCacheMode = MTLCPUCacheModeDefaultCache;
+    texture = [device newTextureWithDescriptor:desc];
+}
+
 - (id<MTLTexture>)drawTextureWithSize:(CGSize)drawableSize
                              revision:(HvPresentRevision *)revision
                                cursor:(uint8_t *)cursorPixels
@@ -172,14 +214,23 @@ static uint64_t quick_frame_hash(const uint8_t *px, uint32_t w, uint32_t h, uint
             if (!gpuTexture) {
                 w = frame.width;
                 h = frame.height;
-                stride = w * 4;
-                size_t size = (size_t)stride * h;
-                if (scanoutCopy.length != size) {
-                    scanoutCopy = [NSMutableData dataWithLength:size];
-                }
-                if (hv_virtio_gpu_frame_blit(fb->gpu, &frame, scanoutCopy.mutableBytes, size, stride)) {
-                    pixels = scanoutCopy.bytes;
-                    if (frame.fourcc == WIN_RAMFB_XBGR) format = MTLPixelFormatRGBA8Unorm;
+                if (frame.fourcc == WIN_RAMFB_XBGR) format = MTLPixelFormatRGBA8Unorm;
+                [self prepareUploadTextureWithWidth:w height:h format:format forScanout:YES];
+                if (scanoutUpload) {
+                    /* frameSlot excludes GPU reads from the prior frame while
+                     * the CPU writes the texture's shared backing buffer. */
+                    if (hv_virtio_gpu_frame_blit(fb->gpu, &frame, scanoutUpload.contents,
+                                                scanoutUpload.length, scanoutRowBytes)) {
+                        gpuTexture = texture;
+                    }
+                } else if (texture) {
+                    stride = w * 4;
+                    size_t size = (size_t)stride * h;
+                    if (scanoutCopy.length != size) scanoutCopy = [NSMutableData dataWithLength:size];
+                    if (hv_virtio_gpu_frame_blit(fb->gpu, &frame, scanoutCopy.mutableBytes,
+                                                size, stride)) {
+                        pixels = scanoutCopy.bytes;
+                    }
                 }
             }
         }
@@ -192,17 +243,9 @@ static uint64_t quick_frame_hash(const uint8_t *px, uint32_t w, uint32_t h, uint
         revision->ramfbHash = quick_frame_hash(pixels, w, h, stride);
         if (!lastPresented.gpu && revision->ramfbHash == lastPresented.ramfbHash &&
             CGSizeEqualToSize(drawableSize, lastDrawableSize)) return nil;
+        [self prepareUploadTextureWithWidth:w height:h format:format forScanout:NO];
     }
 
-    if (texture.width != w || texture.height != h || texture.pixelFormat != format) {
-        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
-                                                                                      width:w
-                                                                                     height:h
-                                                                                  mipmapped:NO];
-        desc.storageMode = MTLStorageModeShared;
-        desc.usage = MTLTextureUsageShaderRead;
-        texture = [device newTextureWithDescriptor:desc];
-    }
     [texture replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:pixels bytesPerRow:stride];
     return texture;
 }

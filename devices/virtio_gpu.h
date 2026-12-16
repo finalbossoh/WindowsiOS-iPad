@@ -8,6 +8,8 @@
 typedef struct HvVirtioGpu HvVirtioGpu;
 /* Takes ownership of backend on success. Call/poll/capture under dev_mu. */
 HvVirtioGpu *hv_virtio_gpu_create(HvMachine *, HvPcie *, WinGpuBackend *);
+/* Check and drain device work on CPU 0 with the device lock held. */
+int hv_virtio_gpu_has_work(HvVirtioGpu *);
 void hv_virtio_gpu_poll(HvVirtioGpu *);
 void hv_virtio_gpu_reset(HvVirtioGpu *);
 void hv_virtio_gpu_destroy(HvVirtioGpu *);

@@ -167,12 +167,24 @@ void hv_virtio_interrupt(HvVirtio *v) {
     hv_pci_set_intx(&v->pci, 1);
 }
 
+static uint16_t *available_ring(HvVirtio *v, HvVirtq *q, uint16_t *index) {
+    uint16_t *avail = hv_phys_ptr(v->m, q->avail, 4 + 2u * q->size);
+    if (!avail) return NULL;
+    *index = __atomic_load_n(&avail[1], __ATOMIC_ACQUIRE);
+    return q->last_avail == *index ? NULL : avail;
+}
+
+int hv_virtq_has_available(HvVirtio *v, int qi) {
+    HvVirtq *q = &v->q[qi];
+    uint16_t index;
+    return q->enabled && available_ring(v, q, &index) != NULL;
+}
+
 int hv_virtq_pop(HvVirtio *v, int qi, HvVirtqElem *e) {
     HvVirtq *q = &v->q[qi];
-    uint16_t *avail = hv_phys_ptr(v->m, q->avail, 4 + 2u * q->size);
-    if (!avail) return 0; /* not set up: nothing taken (-1 means an element was taken but is broken) */
-    uint16_t idx = __atomic_load_n(&avail[1], __ATOMIC_ACQUIRE);
-    if (q->last_avail == idx) return 0;
+    uint16_t idx;
+    uint16_t *avail = available_ring(v, q, &idx);
+    if (!avail) return 0; /* nothing taken; -1 means a broken element was taken */
     /* The guest writes the ring entry (and the descriptors) before the index,
        from another core: the acquire above keeps these reads after it, or a
        stale entry (the driver fills unused ones with 0xffff) comes back. */

@@ -8,6 +8,7 @@
 #define MAX_RES 1024
 #define MAX_CTX 128
 #define MAX_PENDING 512
+#define FENCE_BUCKETS (MAX_PENDING * 2)
 #define MAX_COMMAND (16u << 20)
 #define COMMAND_CACHE_LIMIT (1u << 20)
 #define QUEUE_BATCH 64
@@ -31,6 +32,7 @@ typedef struct {
 } Resource;
 typedef struct Pending {
     struct Pending *next;
+    struct Pending *hash_next;
     uint64_t token;
     uint32_t context, ring;
     int done;
@@ -56,7 +58,8 @@ struct HvVirtioGpu {
     size_t command_buffer_size;
     pthread_mutex_t fence_mu;
     Pending *pending, *pending_tail;
-    unsigned pending_count;
+    Pending *fence_buckets[FENCE_BUCKETS];
+    unsigned pending_count, completed_count;
     uint32_t scanout, x, y, width, height, stride, offset, generation;
     uint64_t publish_fence;
     uint64_t scanout_revision, cursor_revision, cursor_image_revision;
@@ -266,10 +269,13 @@ static void fence_done(void *cookie, uint32_t ctx, uint32_t ring, uint64_t token
     HvMachine *m = g->vio.m;
     int completed = 0;
     pthread_mutex_lock(&g->fence_mu);
-    for (Pending *p = g->pending; p; p = p->next)
+    for (Pending *p = g->fence_buckets[token & (FENCE_BUCKETS - 1)]; p; p = p->hash_next)
         if (p->token == token && p->context == ctx && p->ring == ring) {
             completed = !p->done;
-            p->done = 1;
+            if (completed) {
+                p->done = 1;
+                g->completed_count++;
+            }
             break;
         }
     pthread_mutex_unlock(&g->fence_mu);
@@ -278,32 +284,44 @@ static void fence_done(void *cookie, uint32_t ctx, uint32_t ring, uint64_t token
 }
 static void retire(HvVirtioGpu *g) {
     pthread_mutex_lock(&g->fence_mu);
+    if (!g->completed_count) {
+        pthread_mutex_unlock(&g->fence_mu);
+        return;
+    }
+    Pending *ready = NULL, **ready_tail = &ready;
+    g->pending_tail = NULL;
     Pending **link = &g->pending;
     while (*link) {
         Pending *p = *link;
         if (!p->done) {
+            g->pending_tail = p;
             link = &p->next;
             continue;
         }
         *link = p->next;
         g->pending_count--;
+        g->completed_count--;
+        Pending **bucket = &g->fence_buckets[p->token & (FENCE_BUCKETS - 1)];
+        while (*bucket != p) bucket = &(*bucket)->hash_next;
+        *bucket = p->hash_next;
         if (p->publish && p->token == g->publish_fence) {
             if (u32(p->response) == OK)
                 update_scanout(g, (WinFrameRect){0});
             else
                 g->publish_fence = 0;
         }
-        /* Callbacks only touch the pending list, never VirtIO/device locks. */
-        pthread_mutex_unlock(&g->fence_mu);
-        if (p->reply)
-            complete(g, p->elem, p->response, 24);
-        free(p);
-        pthread_mutex_lock(&g->fence_mu);
+        *ready_tail = p;
+        ready_tail = &p->next;
     }
-    g->pending_tail = NULL;
-    for (Pending *p = g->pending; p; p = p->next)
-        g->pending_tail = p;
+    *ready_tail = NULL;
     pthread_mutex_unlock(&g->fence_mu);
+    /* Guest completions do not need the renderer callback mutex. */
+    while (ready) {
+        Pending *next = ready->next;
+        if (ready->reply) complete(g, ready->elem, ready->response, 24);
+        free(ready);
+        ready = next;
+    }
 }
 static int defer_fence(HvVirtioGpu *g, const HvVirtqElem *e, const uint8_t *response, uint32_t ctx,
                        uint32_t ring, int publish) {
@@ -314,7 +332,9 @@ static int defer_fence(HvVirtioGpu *g, const HvVirtqElem *e, const uint8_t *resp
         return -1;
     if (e) {
         p->reply = 1;
-        *p->elem = *e;
+        p->elem->head = e->head;
+        p->elem->nseg = e->nseg;
+        memcpy(p->elem->seg, e->seg, (size_t)e->nseg * sizeof *e->seg);
         memcpy(p->response, response, 24);
     } else {
         w32(p->response, OK);
@@ -334,11 +354,17 @@ static int defer_fence(HvVirtioGpu *g, const HvVirtqElem *e, const uint8_t *resp
         g->pending = p;
     g->pending_tail = p;
     g->pending_count++;
+    uint32_t bucket = p->token & (FENCE_BUCKETS - 1);
+    p->hash_next = g->fence_buckets[bucket];
+    g->fence_buckets[bucket] = p;
     pthread_mutex_unlock(&g->fence_mu);
     if (g->backend.fence(g->backend.opaque, ctx, ring, p->token)) {
         pthread_mutex_lock(&g->fence_mu);
         w32(p->response, BAD);
-        p->done = 1;
+        if (!p->done) {
+            p->done = 1;
+            g->completed_count++;
+        }
         pthread_mutex_unlock(&g->fence_mu);
     }
     return 0;
@@ -644,7 +670,10 @@ static uint32_t command(HvVirtioGpu *g, const uint8_t *p, size_t n, uint8_t *out
         for (Pending *q = g->pending; q; q = q->next)
             if (q->context == ctx) {
                 w32(q->response, BAD_CONTEXT);
-                q->done = 1;
+                if (!q->done) {
+                    q->done = 1;
+                    g->completed_count++;
+                }
             }
         pthread_mutex_unlock(&g->fence_mu);
         for (unsigned i = 0; i < MAX_CTX; i++)
@@ -919,6 +948,8 @@ static void perform_reset(HvVirtio *v) {
     Pending *p = g->pending;
     g->pending = g->pending_tail = NULL;
     g->pending_count = 0;
+    g->completed_count = 0;
+    memset(g->fence_buckets, 0, sizeof g->fence_buckets);
     pthread_mutex_unlock(&g->fence_mu);
     while (p) {
         Pending *next = p->next;

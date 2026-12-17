@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static HvMachine machine;
 static HvCpu cpus[2];
@@ -305,6 +306,65 @@ static void *finish_thread(void *p) {
     f->done(f->cookie, f->ctx, f->ring, f->token);
     return NULL;
 }
+
+static void test_fence_burst(HvVirtioGpu *g) {
+    const unsigned count = 512;
+    uint64_t tokens[512];
+    HvVirtioGpuStats stats;
+    fake.delayed = 1;
+    begin(0x104, 0);
+    w32(request + 32, 64);
+    w32(request + 36, 64);
+    w32(request + 40, 8);
+    const unsigned rounds = getenv("HV_BENCH_GPU") ? 100 : 1;
+    clock_t callback_time = 0, retire_time = 0;
+    for (unsigned round = 0; round < rounds; round++) {
+        for (unsigned i = 0; i < count; i++) {
+            ok(g, 48);
+            tokens[i] = fake.token;
+        }
+        hv_virtio_gpu_get_stats(g, &stats);
+        assert(stats.pending_fences == count);
+        clock_t start = clock();
+        /* Out-of-order, duplicate, wrong-ring and stale notifications. */
+        fake.done(fake.cookie, fake.ctx, fake.ring + 1, tokens[count - 1]);
+        for (unsigned i = count; i > 0; i--)
+            fake.done(fake.cookie, fake.ctx, fake.ring, tokens[i - 1]);
+        fake.done(fake.cookie, fake.ctx, fake.ring, tokens[0]);
+        callback_time += clock() - start;
+        start = clock();
+        poll_device(g);
+        retire_time += clock() - start;
+        hv_virtio_gpu_get_stats(g, &stats);
+        assert(!stats.pending_fences && stats.scanout_ready);
+        fake.done(fake.cookie, fake.ctx, fake.ring, tokens[count - 1]);
+        assert(!hv_virtio_gpu_has_work(g));
+    }
+    /* Retire alternating entries, then append behind the remaining tail. */
+    for (unsigned i = 0; i < count; i++) {
+        ok(g, 48);
+        tokens[i] = fake.token;
+    }
+    for (unsigned i = 1; i < count; i += 2)
+        fake.done(fake.cookie, fake.ctx, fake.ring, tokens[i]);
+    poll_device(g);
+    hv_virtio_gpu_get_stats(g, &stats);
+    assert(stats.pending_fences == count / 2);
+    for (unsigned i = 1; i < count; i += 2) {
+        ok(g, 48);
+        tokens[i] = fake.token;
+    }
+    for (unsigned i = count; i > 0; i--)
+        fake.done(fake.cookie, fake.ctx, fake.ring, tokens[i - 1]);
+    poll_device(g);
+    hv_virtio_gpu_get_stats(g, &stats);
+    assert(!stats.pending_fences && stats.scanout_ready);
+    fake.delayed = 0;
+    if (getenv("HV_BENCH_GPU"))
+        printf("%u rounds of %u GPU fence callbacks: %.3f ms, retirement: %.3f ms\n",
+               rounds, count, 1000.0 * callback_time / CLOCKS_PER_SEC,
+               1000.0 * retire_time / CLOCKS_PER_SEC);
+}
 int main(void) {
     hv_self = machine.cpu = &cpus[0];
     machine.nram = 1;
@@ -466,6 +526,7 @@ int main(void) {
     assert(frame_revision == first_frame + 1 && used(0) == before + 1);
     assert(hv_virtio_gpu_frame_info(g, &frame) == 1);
     fake.delayed = 0;
+    test_fence_burst(g);
     uint8_t pixels[64 * 64 * 4];
     assert(hv_virtio_gpu_frame_blit(g, &frame, pixels, sizeof pixels, 256));
     assert(r32(pixels + 36) == 0x7cab391e);

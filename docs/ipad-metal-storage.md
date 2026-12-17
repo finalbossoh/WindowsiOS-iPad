@@ -72,6 +72,8 @@ iPad 부팅 화면의 **Guest RAM**에서 2~16GiB를 256MiB 단위로 선택할 
 
 `make test-ipad`는 가상 CPU 수 제한, 분기 캐시 무효화와 주소 공간 ID 재사용, 코어별 메모리 쓰기 권한 추적, VirtIO GPU 명령, RAM 매핑, NVMe 쓰기를 확인합니다. macOS와 Linux에서 실행할 수 있습니다. `HV_BENCH_CPU=1 build/test_windows_cpu`는 32개 페이지의 분기 대상을 등록하고 사용자 분기 캐시를 초기화하는 작업을 2,000회 반복해 소요 시간을 출력합니다. 이 테스트는 호스트에서 실행하며 Windows 전체 실행 성능은 별도로 측정해야 합니다.
 
+주소 캐시의 짧은 목록이 넘치면 채워진 슬롯의 비트맵을 이용해 사용자·커널 항목을 정리합니다. GPU 펜스 완료는 토큰으로 조회하고 완료된 요청을 한 번에 회수합니다. `HV_BENCH_CPU=1 build/test_windows_cpu`와 `HV_BENCH_GPU=1 build/test_windows_gpu`에서 내부 작업 시간을 출력합니다. Linux x64 호스트의 3회 비교 중앙값에서 4,096페이지의 사용자 TLB 정리 1,000회는 111.0ms에서 12.4ms로, 펜스 완료 신호 51,200개는 17.35ms에서 0.96ms로 줄었습니다. iPad에서 게임 실행과 FPS를 측정하는 단계는 남아 있습니다.
+
 GitHub Actions의 **Build WindowsiOS for iPad**는 `main`에 푸시할 때마다 `macos-15-intel`에서 테스트와 iPad용 arm64 Xcode Release 빌드를 실행합니다. 수동 실행 시에는 `macos-26`도 선택할 수 있습니다.
 
 폴더블 기기의 힌지 감지 기능을 포함해 빌드하려면 Xcode 27.1 이상이 필요합니다. [Apple UIHingeInteraction](https://developer.apple.com/documentation/uikit/uihingeinteraction)

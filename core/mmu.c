@@ -377,6 +377,27 @@ void hv_ijc_switch_kernel(HvCpu *cpu, uint64_t new_ttbr1) {
 
 /* TTBR0 changed or an ASID was dropped: only user-half (TTBR0) translations go;
    the kernel's TTBR1 entries stay. */
+/* The list is small for ordinary context switches. Its bitmap still records
+ * every filled slot after the list overflows, so large working sets need not
+ * scan untouched TLB entries. A slot may now belong to the opposite half. */
+static void flush_filled(HvCpu *cpu, uint64_t *bits, int kernel) {
+    for (uint32_t word = 0; word < HV_TLB_FILL_WORDS; word++) {
+        uint64_t pending = bits[word];
+        bits[word] = 0;
+        while (pending) {
+            uint32_t bit = (uint32_t)__builtin_ctzll(pending);
+            pending &= pending - 1;
+            HvTlbEntry *e = &cpu->tlb[word * 64 + bit];
+            if (e->read_tag == HV_TLB_INVALID && e->exec_tag == HV_TLB_INVALID &&
+                e->write_tag == HV_TLB_INVALID) continue;
+            uint64_t tag = e->read_tag != HV_TLB_INVALID ? e->read_tag + HV_TLB_ADJ :
+                           e->exec_tag != HV_TLB_INVALID ? hv_exec_key(e->exec_tag, e->addend) :
+                           e->write_tag + HV_TLB_ADJ;
+            if ((int)((tag >> 55) & 1) == kernel) memset(e, 0x80, sizeof *e);
+        }
+    }
+}
+
 void hv_tlb_flush_user(HvCpu *cpu) {
     if (cpu->m) cpu->m->stats.tlb_flushes++;
     uint32_t n = cpu->nuser_fills;
@@ -391,13 +412,7 @@ void hv_tlb_flush_user(HvCpu *cpu) {
         }
         return;
     }
-    memset(cpu->user_fill_bits, 0, sizeof cpu->user_fill_bits);
-    for (int t = 0; t < 3; t++)
-        for (uint32_t i = 0; i < HV_TLB_SIZE; i++) {
-            HvTlbEntry *e = hv_tlb_ent(cpu, i, t);
-            uint64_t tag = e->read_tag != HV_TLB_INVALID ? e->read_tag + HV_TLB_ADJ : e->exec_tag != HV_TLB_INVALID ? hv_exec_key(e->exec_tag, e->addend) : e->write_tag + HV_TLB_ADJ;
-            if (e->read_tag != HV_TLB_INVALID || e->exec_tag != HV_TLB_INVALID || e->write_tag != HV_TLB_INVALID) if (!((tag >> 55) & 1)) memset(e, 0x80, sizeof *e);
-        }
+    flush_filled(cpu, cpu->user_fill_bits, 0);
 }
 
 /* A TLBI for a big user range: only the user entries filled since the last
@@ -722,13 +737,12 @@ void hv_kva_hist_dump(FILE *f) {
 
 static inline void note_fill(uint32_t code, uint64_t *bits, uint16_t *slots, uint32_t *count, uint32_t cap) {
     uint32_t n = *count;
-    if (n > cap) return;
     uint64_t mask = 1ull << (code & 63);
     uint64_t *word = &bits[code >> 6];
     if (*word & mask) return;
     *word |= mask;
     if (n < cap) slots[n] = (uint16_t)code;
-    *count = n + 1;
+    if (n <= cap) *count = n + 1;
 }
 
 static void tlb_fill(HvCpu *cpu, uint64_t va, int el, const HvWalk *w) {
@@ -1095,12 +1109,7 @@ void hv_tlb_flush_kernel(HvCpu *cpu) {
         }
         return;
     }
-    memset(cpu->kernel_fill_bits, 0, sizeof cpu->kernel_fill_bits);
-    for (int t = 0; t < 3; t++)
-        for (uint32_t i = 0; i < HV_TLB_SIZE; i++) {
-            HvTlbEntry *e = hv_tlb_ent(cpu, i, t);
-            if (kernel_entry(e)) memset(e, 0x80, sizeof *e);
-        }
+    flush_filled(cpu, cpu->kernel_fill_bits, 1);
 }
 
 static int user_entry(const HvTlbEntry *e) {
@@ -1162,10 +1171,7 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
             memset(e, 0x80, sizeof *e);
         }
     } else {
-        memset(cpu->user_fill_bits, 0, sizeof cpu->user_fill_bits);
-        for (uint32_t i = 0; i < HV_TLB_SIZE; i++)
-            for (int t = 0; t < 3; t++)
-                if (user_entry(hv_tlb_ent(cpu, i, t))) memset(hv_tlb_ent(cpu, i, t), 0x80, sizeof(HvTlbEntry));
+        flush_filled(cpu, cpu->user_fill_bits, 0);
     }
     if (s) {
         if (k) s->n = k;

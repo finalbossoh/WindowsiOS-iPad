@@ -6,9 +6,13 @@
 #include <string.h>
 
 #define MAX_RES 1024
+#define RESOURCE_BUCKETS (MAX_RES * 2)
 #define MAX_CTX 128
 #define MAX_PENDING 512
+#define FENCE_BUCKETS (MAX_PENDING * 2)
 #define MAX_COMMAND (16u << 20)
+#define COMMAND_CACHE_LIMIT (1u << 20)
+#define QUEUE_BATCH 64
 #define MAX_BACKING 65536
 #define SCANOUT_HISTORY 16
 #define MAX_GPU_BYTES (UINT64_C(2) << 30)
@@ -20,42 +24,52 @@
 #define BAD_CONTEXT 0x1204u
 #define BAD_PARAMETER 0x1205u
 
-typedef struct {
+typedef struct Resource {
     uint32_t id, format, width, height, blob, flags, mem, owner;
     uint64_t size, map_offset, map_size, backing_size;
     void *pixels, *map;
     struct iovec *iov;
     uint32_t niov;
+    struct Resource *next;
 } Resource;
 typedef struct Pending {
     struct Pending *next;
+    struct Pending *hash_next;
     uint64_t token;
     uint32_t context, ring;
     int done;
     int publish;
     int reply;
-    HvVirtqElem elem;
     uint8_t response[24];
+    HvVirtqElem elem[];
 } Pending;
 struct HvVirtioGpu {
     HvVirtio vio;
     WinGpuBackend backend;
     uint64_t (*transport_read)(HvPciDev *, int, uint64_t, unsigned);
     void (*transport_write)(HvPciDev *, int, uint64_t, uint64_t, unsigned);
-    Resource resources[MAX_RES], *last_map;
-    Resource *resource_cache[MAX_RES];
+    Resource resources[MAX_RES], *free_resources;
+    Resource *resource_buckets[RESOURCE_BUCKETS];
+    Resource *mappings[MAX_RES], *last_map;
+    unsigned mapping_count;
     uint32_t contexts[MAX_CTX];
     uint64_t allocated, next_fence;
     uint64_t control_requests;
+    uint64_t control_errors;
     uint32_t last_command;
+    uint32_t last_failed_command, last_error;
+    uint8_t *command_buffer;
+    size_t command_buffer_size;
     pthread_mutex_t fence_mu;
     Pending *pending, *pending_tail;
-    unsigned pending_count;
+    Pending *fence_buckets[FENCE_BUCKETS];
+    unsigned pending_count, completed_count;
     uint32_t scanout, x, y, width, height, stride, offset, generation;
     uint64_t publish_fence;
     uint64_t scanout_revision, cursor_revision, cursor_image_revision;
     WinFrameRect scanout_damage[SCANOUT_HISTORY];
     int frame_ready;
+    int readback_pending;
     int reset_pending;
     void *texture;
     uint32_t cursor_id, cursor_x, cursor_y, hot_x, hot_y;
@@ -71,18 +85,13 @@ static uint64_t u64(const void *p) {
     return v;
 }
 static void w32(void *p, uint32_t v) { memcpy(p, &v, 4); }
+static unsigned resource_bucket(uint32_t id) {
+    uint32_t hash = (id ^ (id >> 16)) * UINT32_C(0x9e3779b9);
+    return (hash ^ (hash >> 16)) & (RESOURCE_BUCKETS - 1);
+}
 static Resource *resource(HvVirtioGpu *g, uint32_t id) {
-    if (!id)
-        return NULL;
-    uint32_t slot = (id ^ (id >> 10)) & (MAX_RES - 1);
-    Resource *cached = g->resource_cache[slot];
-    if (cached && cached->id == id) return cached;
-    for (unsigned i = 0; i < MAX_RES; i++) {
-        if (g->resources[i].id == id) {
-            g->resource_cache[slot] = &g->resources[i];
-            return &g->resources[i];
-        }
-    }
+    for (Resource *r = g->resource_buckets[resource_bucket(id)]; r; r = r->next)
+        if (r->id == id) return r;
     return NULL;
 }
 static int context(HvVirtioGpu *g, uint32_t id) {
@@ -112,6 +121,7 @@ static void clear_scanout(HvVirtioGpu *g) {
     g->texture = NULL;
     g->scanout = 0;
     g->frame_ready = 0;
+    g->readback_pending = 0;
     g->publish_fence = 0;
     g->generation++;
 }
@@ -126,8 +136,46 @@ static void publish_scanout(HvVirtioGpu *g, WinFrameRect damage) {
     g->scanout_revision++;
     g->scanout_damage[g->scanout_revision % SCANOUT_HISTORY] = damage.width ? damage : full_scanout(g);
 }
+
+static void update_scanout(HvVirtioGpu *g, WinFrameRect damage) {
+    Resource *r = resource(g, g->scanout);
+    g->publish_fence = 0;
+    if (r && r->blob == 2 && !g->texture && r->pixels) {
+        g->readback_pending = 1;
+        return;
+    }
+    publish_scanout(g, damage);
+}
+
+static void readback_scanout(HvVirtioGpu *g) {
+    if (!g->readback_pending || g->publish_fence) return;
+    g->readback_pending = 0;
+    Resource *r = resource(g, g->scanout);
+    if (g->backend.readback(g->backend.opaque, r->id, r->width, r->height, r->width * 4, r->pixels)) {
+        g->control_errors++;
+        g->last_failed_command = 0x104; /* scanout readback after a host fence */
+        g->last_error = BAD;
+        return;
+    }
+    publish_scanout(g, (WinFrameRect){0});
+}
+/* The mappings are sorted by offset and do not overlap. */
+static unsigned mapping_after(const HvVirtioGpu *g, uint64_t offset) {
+    unsigned lo = 0, hi = g->mapping_count;
+    while (lo < hi) {
+        unsigned mid = lo + (hi - lo) / 2;
+        if (g->mappings[mid]->map_offset > offset) hi = mid;
+        else lo = mid + 1;
+    }
+    return lo;
+}
+
 static void unmap(HvVirtioGpu *g, Resource *r) {
     if (r->map) {
+        unsigned pos = mapping_after(g, r->map_offset) - 1;
+        g->mapping_count--;
+        memmove(&g->mappings[pos], &g->mappings[pos + 1],
+                (g->mapping_count - pos) * sizeof *g->mappings);
         g->backend.unmap(g->backend.opaque, r->id);
         r->map = NULL;
         r->map_size = 0;
@@ -150,21 +198,25 @@ static void unref(HvVirtioGpu *g, Resource *r) {
     free(r->pixels);
     free(r->iov);
     g->allocated -= r->size;
-    memset(r, 0, sizeof *r);
+    Resource **link = &g->resource_buckets[resource_bucket(r->id)];
+    while (*link != r) link = &(*link)->next;
+    *link = r->next;
+    *r = (Resource){.next = g->free_resources};
+    g->free_resources = r;
 }
 static Resource *new_resource(HvVirtioGpu *g, uint32_t id, uint64_t size) {
-    if (!id || resource(g, id) || !size || size > MAX_GPU_BYTES || size > SIZE_MAX ||
+    if (!g->free_resources || !id || resource(g, id) || !size || size > MAX_GPU_BYTES || size > SIZE_MAX ||
         size > MAX_GPU_BYTES - g->allocated)
         return NULL;
-    for (unsigned i = 0; i < MAX_RES; i++)
-        if (!g->resources[i].id) {
-            Resource *r = &g->resources[i];
-            r->id = id;
-            r->size = size;
-            g->allocated += size;
-            return r;
-        }
-    return NULL;
+    Resource *r = g->free_resources;
+    g->free_resources = r->next;
+    unsigned bucket = resource_bucket(id);
+    r->next = g->resource_buckets[bucket];
+    g->resource_buckets[bucket] = r;
+    r->id = id;
+    r->size = size;
+    g->allocated += size;
+    return r;
 }
 static struct iovec *backing(HvVirtioGpu *g, const uint8_t *p, size_t bytes, uint32_t count,
                              uint64_t *total) {
@@ -235,10 +287,13 @@ static void fence_done(void *cookie, uint32_t ctx, uint32_t ring, uint64_t token
     HvMachine *m = g->vio.m;
     int completed = 0;
     pthread_mutex_lock(&g->fence_mu);
-    for (Pending *p = g->pending; p; p = p->next)
+    for (Pending *p = g->fence_buckets[token & (FENCE_BUCKETS - 1)]; p; p = p->hash_next)
         if (p->token == token && p->context == ctx && p->ring == ring) {
             completed = !p->done;
-            p->done = 1;
+            if (completed) {
+                p->done = 1;
+                g->completed_count++;
+            }
             break;
         }
     pthread_mutex_unlock(&g->fence_mu);
@@ -247,43 +302,57 @@ static void fence_done(void *cookie, uint32_t ctx, uint32_t ring, uint64_t token
 }
 static void retire(HvVirtioGpu *g) {
     pthread_mutex_lock(&g->fence_mu);
+    if (!g->completed_count) {
+        pthread_mutex_unlock(&g->fence_mu);
+        return;
+    }
+    Pending *ready = NULL, **ready_tail = &ready;
+    g->pending_tail = NULL;
     Pending **link = &g->pending;
     while (*link) {
         Pending *p = *link;
         if (!p->done) {
+            g->pending_tail = p;
             link = &p->next;
             continue;
         }
         *link = p->next;
         g->pending_count--;
+        g->completed_count--;
+        Pending **bucket = &g->fence_buckets[p->token & (FENCE_BUCKETS - 1)];
+        while (*bucket != p) bucket = &(*bucket)->hash_next;
+        *bucket = p->hash_next;
         if (p->publish && p->token == g->publish_fence) {
             if (u32(p->response) == OK)
-                publish_scanout(g, (WinFrameRect){0});
+                update_scanout(g, (WinFrameRect){0});
             else
                 g->publish_fence = 0;
         }
-        /* Callbacks only touch the pending list, never VirtIO/device locks. */
-        pthread_mutex_unlock(&g->fence_mu);
-        if (p->reply)
-            complete(g, &p->elem, p->response, 24);
-        free(p);
-        pthread_mutex_lock(&g->fence_mu);
+        *ready_tail = p;
+        ready_tail = &p->next;
     }
-    g->pending_tail = NULL;
-    for (Pending *p = g->pending; p; p = p->next)
-        g->pending_tail = p;
+    *ready_tail = NULL;
     pthread_mutex_unlock(&g->fence_mu);
+    /* Guest completions do not need the renderer callback mutex. */
+    while (ready) {
+        Pending *next = ready->next;
+        if (ready->reply) complete(g, ready->elem, ready->response, 24);
+        free(ready);
+        ready = next;
+    }
 }
 static int defer_fence(HvVirtioGpu *g, const HvVirtqElem *e, const uint8_t *response, uint32_t ctx,
                        uint32_t ring, int publish) {
     if (g->pending_count >= MAX_PENDING)
         return -1;
-    Pending *p = calloc(1, sizeof *p);
+    Pending *p = calloc(1, sizeof *p + (e ? sizeof *e : 0));
     if (!p)
         return -1;
     if (e) {
         p->reply = 1;
-        p->elem = *e;
+        p->elem->head = e->head;
+        p->elem->nseg = e->nseg;
+        memcpy(p->elem->seg, e->seg, (size_t)e->nseg * sizeof *e->seg);
         memcpy(p->response, response, 24);
     } else {
         w32(p->response, OK);
@@ -303,11 +372,17 @@ static int defer_fence(HvVirtioGpu *g, const HvVirtqElem *e, const uint8_t *resp
         g->pending = p;
     g->pending_tail = p;
     g->pending_count++;
+    uint32_t bucket = p->token & (FENCE_BUCKETS - 1);
+    p->hash_next = g->fence_buckets[bucket];
+    g->fence_buckets[bucket] = p;
     pthread_mutex_unlock(&g->fence_mu);
     if (g->backend.fence(g->backend.opaque, ctx, ring, p->token)) {
         pthread_mutex_lock(&g->fence_mu);
         w32(p->response, BAD);
-        p->done = 1;
+        if (!p->done) {
+            p->done = 1;
+            g->completed_count++;
+        }
         pthread_mutex_unlock(&g->fence_mu);
     }
     return 0;
@@ -408,8 +483,6 @@ static uint32_t command(HvVirtioGpu *g, const uint8_t *p, size_t n, uint8_t *out
                     r->pixels = malloc((size_t)r->size);
                 if (!r->pixels)
                     return OOM;
-                if (g->backend.readback(g->backend.opaque, id, w, h, w * 4, r->pixels))
-                    return BAD;
             }
         }
         clear_scanout(g);
@@ -427,9 +500,6 @@ static uint32_t command(HvVirtioGpu *g, const uint8_t *p, size_t n, uint8_t *out
     case 0x104:
         NEED(48);
         RES(u32(p + 40));
-        if (r->blob == 2 && g->scanout == r->id && !g->texture && r->pixels &&
-            g->backend.readback(g->backend.opaque, r->id, r->width, r->height, r->width * 4, r->pixels))
-            return BAD;
         /* 2D pixels are published by TRANSFER_TO_HOST_2D. The duplicate
            RESOURCE_FLUSH is still acknowledged. Renderer surfaces need a fence. */
         *scanout_changed = r->blob && r->id == g->scanout;
@@ -562,6 +632,7 @@ static uint32_t command(HvVirtioGpu *g, const uint8_t *p, size_t n, uint8_t *out
             return BAD_SCANOUT;
         uint32_t id = u32(p + 44), w = u32(p + 48), h = u32(p + 52), fmt = u32(p + 56),
                  stride = u32(p + 64), offset = u32(p + 80);
+        uint32_t visible_w = u32(p + 32), visible_h = u32(p + 36);
         if (!id) {
             clear_scanout(g);
             return OK;
@@ -569,19 +640,28 @@ static uint32_t command(HvVirtioGpu *g, const uint8_t *p, size_t n, uint8_t *out
         RES(id);
         if (r->blob != 1 || !w || !h || w > 4096 || h > 4096 || !fourcc(fmt) ||
             stride < (uint64_t)w * 4 || stride > 65536 || offset > r->size ||
-            (uint64_t)stride * h > r->size - offset || a || b || u32(p + 32) != w || u32(p + 36) != h)
+            (uint64_t)stride * h > r->size - offset ||
+            !visible_w || !visible_h || a >= w || b >= h || visible_w > w - a || visible_h > h - b)
             return BAD_PARAMETER;
-        void *texture = g->backend.texture(g->backend.opaque, id, w, h, fmt, stride, offset);
+        uint32_t visible_offset = offset + b * stride + a * 4;
+        if (g->scanout == id && g->width == visible_w && g->height == visible_h &&
+            g->stride == stride && g->offset == visible_offset && r->format == fmt &&
+            (g->texture || r->map)) {
+            *scanout_changed = 1;
+            return OK;
+        }
+        void *texture = g->backend.texture(g->backend.opaque, id, visible_w, visible_h,
+                                           fmt, stride, visible_offset);
         if (!texture && !r->map)
             return BAD_RESOURCE;
         clear_scanout(g);
         g->texture = texture;
         g->scanout = id;
-        g->width = w;
-        g->height = h;
+        g->width = visible_w;
+        g->height = visible_h;
         g->x = g->y = 0;
         g->stride = stride;
-        g->offset = offset;
+        g->offset = visible_offset;
         r->format = fmt;
         *scanout_changed = 1;
         return OK;
@@ -608,7 +688,10 @@ static uint32_t command(HvVirtioGpu *g, const uint8_t *p, size_t n, uint8_t *out
         for (Pending *q = g->pending; q; q = q->next)
             if (q->context == ctx) {
                 w32(q->response, BAD_CONTEXT);
-                q->done = 1;
+                if (!q->done) {
+                    q->done = 1;
+                    g->completed_count++;
+                }
             }
         pthread_mutex_unlock(&g->fence_mu);
         for (unsigned i = 0; i < MAX_CTX; i++)
@@ -701,16 +784,20 @@ static uint32_t command(HvVirtioGpu *g, const uint8_t *p, size_t n, uint8_t *out
         if (r->blob != 1 || !(r->flags & 1) || r->map || offset % 65536 ||
             offset > HV_GPU_HOSTMEM_SIZE || r->size > HV_GPU_HOSTMEM_SIZE - offset)
             return BAD_PARAMETER;
-        for (unsigned i = 0; i < MAX_RES; i++) {
-            Resource *t = &g->resources[i];
-            if (t->map && offset < t->map_offset + t->map_size && t->map_offset < offset + r->size)
-                return BAD_PARAMETER;
-        }
+        unsigned pos = mapping_after(g, offset);
+        Resource *previous = pos ? g->mappings[pos - 1] : NULL;
+        if ((previous && offset - previous->map_offset < previous->map_size) ||
+            (pos < g->mapping_count && g->mappings[pos]->map_offset - offset < r->size))
+            return BAD_PARAMETER;
         if (g->backend.map(g->backend.opaque, a, &map, &bytes, &info) || !map || bytes < r->size)
             return BAD;
         r->map = map;
         r->map_size = r->size;
         r->map_offset = offset;
+        memmove(&g->mappings[pos + 1], &g->mappings[pos],
+                (g->mapping_count - pos) * sizeof *g->mappings);
+        g->mappings[pos] = r;
+        g->mapping_count++;
         *scanout_changed = r->id == g->scanout && !g->texture;
         w32(out + 24, info);
         w32(out + 28, 0);
@@ -730,11 +817,24 @@ static uint32_t command(HvVirtioGpu *g, const uint8_t *p, size_t n, uint8_t *out
 #undef NEED
 #undef RES
 }
+static uint8_t *command_buffer(HvVirtioGpu *g, size_t bytes) {
+    if (bytes > COMMAND_CACHE_LIMIT) return malloc(bytes);
+    if (bytes > g->command_buffer_size) {
+        size_t size = g->command_buffer_size ? g->command_buffer_size : 1024;
+        while (size < bytes) size *= 2;
+        uint8_t *buffer = realloc(g->command_buffer, size);
+        if (!buffer) return NULL;
+        g->command_buffer = buffer;
+        g->command_buffer_size = size;
+    }
+    return g->command_buffer;
+}
+
 static void drain_queue(HvVirtio *v, int qi) {
     HvVirtioGpu *g = v->dev;
     HvVirtqElem e;
     int popped;
-    for (unsigned batch = 0; batch < 128 && (popped = hv_virtq_pop(v, qi, &e)) != 0; batch++) {
+    for (unsigned batch = 0; batch < QUEUE_BATCH && (popped = hv_virtq_pop(v, qi, &e)) != 0; batch++) {
         if (qi == 1) {
             uint8_t p[56];
             if (popped > 0 && hv_virtq_read(v, &e, 0, p, sizeof p) == sizeof p &&
@@ -775,7 +875,7 @@ static void drain_queue(HvVirtio *v, int qi) {
             memcpy(out, header, 24);
             w32(out + 4, u32(header + 4) & 3u);
             uint8_t local[512];
-            uint8_t *p = readable <= sizeof local ? local : malloc((size_t)readable);
+            uint8_t *p = readable <= sizeof local ? local : command_buffer(g, (size_t)readable);
             if (!p)
                 status = OOM;
             else {
@@ -784,13 +884,17 @@ static void drain_queue(HvVirtio *v, int qi) {
                 if (!(u32(header + 4) & ~3u) &&
                     hv_virtq_read(v, &e, sizeof header, p + sizeof header, body) == body)
                     status = command(g, p, (size_t)readable, out, &size, &scanout_changed, &damage);
-                if (p != local)
-                    free(p);
+                if (readable > COMMAND_CACHE_LIMIT) free(p);
             }
         }
         if (writable < size) {
             status = BAD_PARAMETER;
             size = 24;
+        }
+        if (status >= BAD) {
+            g->control_errors++;
+            g->last_failed_command = u32(header);
+            g->last_error = status;
         }
         w32(out, status);
         uint32_t flags = u32(header + 4);
@@ -802,7 +906,7 @@ static void drain_queue(HvVirtio *v, int qi) {
                 ctx = r->owner;
                 publish = 1;
             } else
-                publish_scanout(g, damage);
+                update_scanout(g, damage);
         }
         if (status == OK && context(g, ctx) && (flags & 1)) {
             uint32_t ring = (flags & 2) ? header[20] : 0;
@@ -826,15 +930,12 @@ static Resource *mapped_at(HvVirtioGpu *g, uint64_t off, unsigned size) {
     if (r && r->map && r->map_size >= size && off >= r->map_offset &&
         off - r->map_offset <= r->map_size - size)
         return r;
-    for (unsigned i = 0; i < MAX_RES; i++) {
-        r = &g->resources[i];
-        if (r->map && r->map_size >= size && off >= r->map_offset &&
-            off - r->map_offset <= r->map_size - size) {
-            g->last_map = r;
-            return r;
-        }
-    }
-    return NULL;
+    unsigned pos = mapping_after(g, off);
+    if (!pos) return NULL;
+    r = g->mappings[pos - 1];
+    if (r->map_size < size || off - r->map_offset > r->map_size - size) return NULL;
+    g->last_map = r;
+    return r;
 }
 static uint64_t bar_read(HvPciDev *d, int bar, uint64_t off, unsigned size) {
     HvVirtioGpu *g = ((HvVirtio *)d->opaque)->dev;
@@ -866,6 +967,8 @@ static void perform_reset(HvVirtio *v) {
     Pending *p = g->pending;
     g->pending = g->pending_tail = NULL;
     g->pending_count = 0;
+    g->completed_count = 0;
+    memset(g->fence_buckets, 0, sizeof g->fence_buckets);
     pthread_mutex_unlock(&g->fence_mu);
     while (p) {
         Pending *next = p->next;
@@ -896,6 +999,10 @@ HvVirtioGpu *hv_virtio_gpu_create(HvMachine *m, HvPcie *p, WinGpuBackend *backen
     HvVirtioGpu *g = calloc(1, sizeof *g);
     if (!g)
         return NULL;
+    for (unsigned i = MAX_RES; i > 0; i--) {
+        g->resources[i - 1].next = g->free_resources;
+        g->free_resources = &g->resources[i - 1];
+    }
     pthread_mutex_init(&g->fence_mu, NULL);
     g->backend = *backend;
     if (!g->backend.num_capsets) {
@@ -972,10 +1079,12 @@ void hv_virtio_gpu_poll(HvVirtioGpu *g) {
     }
     retire(g);
     if (g->vio.status & 4)
-        for (int qi = 0; qi < 2; qi++)
+        for (int qi = 1; qi >= 0; qi--)
             if (g->vio.q[qi].enabled)
                 drain_queue(&g->vio, qi);
     retire(g);
+    /* A single readback covers all completed updates to the current scanout. */
+    readback_scanout(g);
 }
 void hv_virtio_gpu_destroy(HvVirtioGpu *g) {
     if (!g)
@@ -985,6 +1094,7 @@ void hv_virtio_gpu_destroy(HvVirtioGpu *g) {
         g->vio.pci.bus->dev[g->vio.pci.slot] = NULL;
     perform_reset(&g->vio);
     g->backend.destroy(g->backend.opaque);
+    free(g->command_buffer);
     pthread_mutex_destroy(&g->fence_mu);
     free(g);
 }
@@ -1014,9 +1124,15 @@ void hv_virtio_gpu_revisions(const HvVirtioGpu *g, uint64_t *scanout, uint64_t *
 void hv_virtio_gpu_get_stats(const HvVirtioGpu *g, HvVirtioGpuStats *stats) {
     *stats = (HvVirtioGpuStats){
         .control_requests = g->control_requests,
+        .control_errors = g->control_errors,
         .device_status = g->vio.status,
         .last_command = g->last_command,
+        .last_failed_command = g->last_failed_command,
+        .last_error = g->last_error,
         .pending_fences = g->pending_count,
+        .scanout = g->scanout,
+        .scanout_ready = g->frame_ready && !g->reset_pending,
+        .scanout_revision = g->scanout_revision,
     };
 }
 static int same_frame(HvVirtioGpu *g, const WinRamfb *expected) {

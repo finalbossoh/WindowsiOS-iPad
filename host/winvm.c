@@ -261,8 +261,8 @@ int hv_winvm_create(const HvWinVmConfig *c, char *err, size_t errlen) {
         d0_ptr = &disk0;
     }
     if (c->disk1 && *c->disk1) {
-        if (hv_disk_open(&disk1, c->disk1, 0, 1) != 0) {
-            error = "Cannot open secondary/installer disk image.";
+        if (hv_disk_open(&disk1, c->disk1, 0, !c->disk1_writable) != 0) {
+            error = "Cannot open secondary NVMe disk image.";
             goto failed;
         }
         d1_ptr = &disk1;
@@ -410,6 +410,7 @@ static void join_secondaries(void) {
 void hv_winvm_flush_disks(void) {
     os_unfair_lock_lock(&disk_lock);
     if (disk0.fd >= 0) hv_disk_sync(&disk0);
+    if (disk1.fd >= 0 && !disk1.readonly) hv_disk_sync(&disk1);
     os_unfair_lock_unlock(&disk_lock);
 }
 
@@ -600,16 +601,16 @@ void hv_winvm_send_ctrl_alt_del(void) {
 }
 
 void hv_winvm_usb_stats(int *kbd_ready, int *tab_ready, uint64_t *delivered) {
-    os_unfair_lock_lock(&control_lock);
+    /* A diagnostic sample must not wait for a guest USB transfer or block UI updates. */
+    if (kbd_ready) *kbd_ready = 0;
+    if (tab_ready) *tab_ready = 0;
+    if (delivered) *delivered = 0;
+    if (!os_unfair_lock_trylock(&control_lock)) return;
     HvXhci *x = guest_active ? board.usb : NULL;
-    if (!x) {
-        if (kbd_ready) *kbd_ready = 0;
-        if (tab_ready) *tab_ready = 0;
-        if (delivered) *delivered = 0;
+    if (!x || pthread_mutex_trylock(&x->mu) != 0) {
         os_unfair_lock_unlock(&control_lock);
         return;
     }
-    pthread_mutex_lock(&x->mu);
     int ks = x->kbd_slot;
     int ts = x->tab_slot;
     if (kbd_ready) *kbd_ready = (ks >= 1 && ks <= HV_XHCI_SLOTS && x->slots[ks].ep_running[3]) ? 1 : 0;

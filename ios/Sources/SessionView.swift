@@ -4,6 +4,7 @@ import UIKit
 
 struct SessionView: View {
     @ObservedObject var vm: VMViewModel
+    @AppStorage("winios.nativeDisplayResolution") private var nativeDisplayResolution = false
     private let uiHaptic = UIImpactFeedbackGenerator(style: .light)
     private var hardwareInputEnabled: Bool { vm.isVMRunning && vm.activeSafariURL == nil }
 
@@ -159,6 +160,7 @@ struct SessionView: View {
                         rightClickArmed: $vm.rightClickArmed,
                         keyboardVisible: .constant(false),
                         hardwareInputEnabled: hardwareInputEnabled,
+                        nativeDisplayResolution: nativeDisplayResolution,
                         onThreeFingerTap: {
                             withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
                                 vm.enterFullScreen()
@@ -329,6 +331,7 @@ struct SessionView: View {
                 rightClickArmed: $vm.rightClickArmed,
                 keyboardVisible: $vm.systemKeyboardVisible,
                 hardwareInputEnabled: hardwareInputEnabled,
+                nativeDisplayResolution: nativeDisplayResolution,
                 onControlsShortcut: { vm.controlBarVisible = true },
                 onThreeFingerTap: {
                     withAnimation(.spring(response: 0.25, dampingFraction: 0.86)) {
@@ -546,8 +549,19 @@ struct SessionView: View {
                     vm.rightClickArmed.toggle()
                 }
 
-                studioPillItem(icon: "waveform.path.ecg", label: "Task Mgr") {
-                    WinIOSBridge.shared.sendKeyCombo(withModifiers: [NSNumber(value: 0xe0), NSNumber(value: 0xe1)], key: 0x29)
+                Menu {
+                    Button("Windows Task Manager", systemImage: "waveform.path.ecg", action: openTaskManager)
+                    Button("Windows Security Screen", systemImage: "lock.shield") {
+                        WinIOSBridge.shared.sendKeyCombo(withModifiers: [NSNumber(value: 0xe0), NSNumber(value: 0xe2)], key: 0x4c)
+                    }
+                    if UIDevice.current.userInterfaceIdiom == .pad {
+                        Toggle("Native iPad Resolution", isOn: $nativeDisplayResolution)
+                    }
+                } label: {
+                    Label("Display & Recovery", systemImage: "display")
+                        .font(.system(size: 10, weight: .semibold))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 7)
                 }
 
                 studioPillItem(icon: "power", label: "") {
@@ -575,6 +589,10 @@ struct SessionView: View {
             )
             .shadow(color: .black.opacity(0.55), radius: 14, x: 0, y: 6)
         }
+    }
+
+    private func openTaskManager() {
+        WinIOSBridge.shared.sendKeyCombo(withModifiers: [NSNumber(value: 0xe0), NSNumber(value: 0xe1)], key: 0x29)
     }
 
     private func studioPillItem(

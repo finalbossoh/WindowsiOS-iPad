@@ -7,9 +7,10 @@
 #define HV_GPU_HOSTMEM_SIZE (UINT64_C(4) << 30)
 typedef struct HvVirtioGpu HvVirtioGpu;
 typedef struct HvVirtioGpuStats {
-    uint64_t control_requests;
-    uint32_t device_status, last_command;
+    uint64_t control_requests, control_errors, scanout_revision;
+    uint32_t device_status, last_command, last_failed_command, last_error, scanout;
     unsigned pending_fences;
+    int scanout_ready;
 } HvVirtioGpuStats;
 /* Takes ownership of backend on success. Call/poll/capture under dev_mu. */
 HvVirtioGpu *hv_virtio_gpu_create(HvMachine *, HvPcie *, WinGpuBackend *);

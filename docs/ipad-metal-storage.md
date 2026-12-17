@@ -42,6 +42,12 @@ Metal은 VirtIO 화면 또는 커서의 상태가 바뀌거나 표시 영역이 
 
 VirtIO GPU에 처리할 명령, 펜스 또는 리셋이 없으면 Metal 렌더러 폴링을 건너뜁니다. 다른 vCPU의 그래픽 명령이나 비동기 펜스 완료는 렌더러를 담당하는 vCPU를 깨웁니다. CPU에서 복사하는 VirtIO 화면은 지원되는 경우 Metal 텍스처의 공유 버퍼에 직접 써서 중간 복사를 줄입니다.
 
+## 가상 CPU 선택
+
+iPad 부팅 화면의 **Guest CPU**에서 가상 CPU 수를 조절합니다. 기본값은 4개입니다. iPadOS가 보고한 활성 프로세서 수에서 하나를 뺀 값을 상한으로 삼고, 2~8개 범위에서 설정합니다. 선택한 값은 다음 부팅에도 유지됩니다. 부팅 시 활성 프로세서 수가 줄었다면 그때의 상한을 적용합니다. 실제 적용된 개수는 부팅 상태와 `boot_status.txt`의 `cpus`에서 확인할 수 있습니다.
+
+여러 작업을 동시에 실행한다면 4개와 6개로 같은 작업의 완료 시간을 비교해 보세요. 가상 CPU마다 변환 캐시와 스레드가 필요합니다. 화면 반응이 느려지거나 메모리가 부족해지면 Windows를 종료한 뒤 개수를 줄이세요.
+
 ## 게스트 RAM 선택
 
 iPad 부팅 화면의 **Guest RAM**에서 2~16GiB를 256MiB 단위로 선택할 수 있습니다. 기본값은 4GiB이며, 선택한 용량은 저장되어 다음 부팅부터 적용됩니다. Windows 11 설치에는 4GiB 이상을 사용합니다.
@@ -58,7 +64,9 @@ iPad 부팅 화면의 **Guest RAM**에서 2~16GiB를 256MiB 단위로 선택할 
 
 ## 테스트 및 출처
 
-`make test-ipad`는 VirtIO GPU 명령, RAM의 용량과 매핑 실패 복구, NVMe 연속 쓰기와 일괄 0 쓰기를 확인합니다. macOS와 Linux에서 실행할 수 있습니다. GitHub Actions의 **Build WindowsiOS for iPad**는 `main`에 푸시할 때마다 `macos-15-intel`에서 테스트와 iPad용 arm64 Xcode Release 빌드를 실행합니다. 수동 실행 시에는 `macos-26`도 선택할 수 있습니다.
+`make test-ipad`는 가상 CPU 수 제한, 분기 캐시 무효화와 주소 공간 ID 재사용, 코어별 메모리 쓰기 권한 추적, VirtIO GPU 명령, RAM 매핑, NVMe 쓰기를 확인합니다. macOS와 Linux에서 실행할 수 있습니다. `HV_BENCH_CPU=1 build/test_windows_cpu`는 32개 페이지의 분기 대상을 등록하고 사용자 분기 캐시를 초기화하는 작업을 2,000회 반복해 소요 시간을 출력합니다. 이 테스트는 호스트에서 실행하며 Windows 전체 실행 성능은 별도로 측정해야 합니다.
+
+GitHub Actions의 **Build WindowsiOS for iPad**는 `main`에 푸시할 때마다 `macos-15-intel`에서 테스트와 iPad용 arm64 Xcode Release 빌드를 실행합니다. 수동 실행 시에는 `macos-26`도 선택할 수 있습니다.
 
 폴더블 기기의 힌지 감지 기능을 포함해 빌드하려면 Xcode 27.1 이상이 필요합니다. [Apple UIHingeInteraction](https://developer.apple.com/documentation/uikit/uihingeinteraction)
 

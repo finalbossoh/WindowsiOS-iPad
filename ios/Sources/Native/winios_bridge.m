@@ -2,6 +2,7 @@
 #import "winios_bridge.h"
 
 #include "hvsparse.h"
+#include "guest_cpu.h"
 #include "share.h"
 #include "winios_jit.h"
 #include "winvm.h"
@@ -18,6 +19,7 @@ static WinIOSBridge *s_shared_bridge = nil;
 static NSString *const kReadyToBoot = @"Ready to boot Windows";
 static NSString *const kGuestMemoryMode = @"winios.guestMemoryMode";
 static NSString *const kGuestMemoryMB = @"winios.guestMemoryMB";
+static NSString *const kGuestCPUCount = @"winios.guestCPUCount";
 static NSString *const kDirect3DEnabled = @"winios.direct3DEnabled";
 static const NSInteger kDefaultGuestMemoryMB = 4096;
 static const NSInteger kMinimumGuestMemoryMB = 2048;
@@ -91,6 +93,7 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
 
 + (NSInteger)minimumGuestMemoryMB { return kMinimumGuestMemoryMB; }
 + (NSInteger)maximumGuestMemoryMB { return WIN_RAM_MAX_MIB; }
++ (NSInteger)maximumGuestCPUCount { return win_cpu_limit(NSProcessInfo.processInfo.activeProcessorCount); }
 
 + (WinIOSBridge *)shared {
     static dispatch_once_t onceToken;
@@ -397,6 +400,16 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     [[NSUserDefaults standardUserDefaults] setInteger:mode forKey:kGuestMemoryMode];
 }
 
+- (NSInteger)guestCPUCount {
+    NSInteger value = [[NSUserDefaults standardUserDefaults] integerForKey:kGuestCPUCount];
+    return win_cpu_count(value, NSProcessInfo.processInfo.activeProcessorCount);
+}
+
+- (void)setGuestCPUCount:(NSInteger)value {
+    if (value < WIN_CPU_MIN || value > WinIOSBridge.maximumGuestCPUCount) return;
+    [[NSUserDefaults standardUserDefaults] setInteger:value forKey:kGuestCPUCount];
+}
+
 - (NSInteger)guestMemoryMB {
     NSInteger value = [[NSUserDefaults standardUserDefaults] integerForKey:kGuestMemoryMB];
     if (value < kMinimumGuestMemoryMB || value > WIN_RAM_MAX_MIB) return kDefaultGuestMemoryMB;
@@ -520,7 +533,7 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         NSBundle.mainBundle.privateFrameworksPath : nil;
 
     _configuredRamMB = ramMB;
-    _configuredCPUs = 4;
+    _configuredCPUs = isPad ? (int)self.guestCPUCount : WIN_CPU_DEFAULT;
     const int cpuCount = _configuredCPUs;
     CAMetalLayer *initialLayer = _pendingLayer;
     hv_winvm_set_display_layer((__bridge void *)initialLayer);

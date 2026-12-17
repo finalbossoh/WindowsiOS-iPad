@@ -160,6 +160,11 @@ typedef struct HvCpu {
     int halted;              /* SYSTEM_OFF / SYSTEM_RESET / guest panic: the machine stops */
     int off;                 /* PSCI: powered off (a secondary not started yet, or CPU_OFF) until CPU_ON */
     int parked_off;          /* off, and its thread is waiting (so CPU_ON may reset it) */
+
+    /* Thread-local diagnostic history. icount also indexes the block ring. */
+    uint64_t recent[16];     /* pc | el */
+    struct { uint64_t from, to, spsr; uint32_t kind, el; } elchg[16];
+    uint32_t nelchg;
 } HvCpu;
 
 #define HV_CPU_X(n)        ((n) * 8)

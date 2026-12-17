@@ -35,14 +35,21 @@ struct SessionView: View {
                 .accessibilityHidden(!vm.isVMRunning)
 
                 if !vm.isVMRunning {
-                    surfaceHeroBootOverlay(laptopActive: laptopActive)
-                        .padding(20)
-                        .frame(
-                            maxWidth: .infinity,
-                            maxHeight: laptopActive ? size.height * 0.50 : .infinity,
-                            alignment: .center
-                        )
-                        .frame(maxHeight: .infinity, alignment: laptopActive ? .top : .center)
+                    ViewThatFits(in: .vertical) {
+                        surfaceHeroBootOverlay(laptopActive: laptopActive)
+                            .fixedSize(horizontal: false, vertical: true)
+                        ScrollView {
+                            surfaceHeroBootOverlay(laptopActive: laptopActive)
+                                .frame(maxWidth: .infinity)
+                        }
+                    }
+                    .padding(20)
+                    .frame(
+                        maxWidth: .infinity,
+                        maxHeight: laptopActive ? size.height * 0.50 : .infinity,
+                        alignment: .center
+                    )
+                    .frame(maxHeight: .infinity, alignment: laptopActive ? .top : .center)
                 } else if vm.controlBarVisible && vm.presentedFrames == 0 {
                     VStack(spacing: 8) {
                         ProgressView("Waiting for the Windows display…")
@@ -654,7 +661,7 @@ struct SessionView: View {
 
             if !vm.isUnpacking && !vm.isStarting {
                 if UIDevice.current.userInterfaceIdiom == .pad {
-                    guestMemoryControls
+                    guestHardwareControls
                 }
                 if vm.direct3DRuntimeInstalled {
                     Toggle("Direct3D 11 (experimental)", isOn: $vm.direct3DEnabled)
@@ -722,12 +729,18 @@ struct SessionView: View {
         .shadow(color: .black.opacity(0.70), radius: 24, x: 0, y: 10)
     }
 
-    private var guestMemoryControls: some View {
+    private var guestHardwareControls: some View {
         let guestGiB = Double(vm.guestMemoryMB) / 1024
         let size = guestGiB.formatted(.number.precision(.fractionLength(0...2)))
         let minimum = Double(WinIOSBridge.minimumGuestMemoryMB)
         let maximum = Double(WinIOSBridge.maximumGuestMemoryMB)
         return VStack(spacing: 8) {
+            Stepper(value: $vm.guestCPUCount, in: 2...WinIOSBridge.maximumGuestCPUCount) {
+                Text("Guest CPU · \(vm.guestCPUCount) vCPUs")
+                    .font(.footnote.monospacedDigit())
+            }
+            .accessibilityLabel("Guest CPU count")
+            .accessibilityValue("\(vm.guestCPUCount) virtual CPUs")
             Text("Guest RAM · \(size) GiB")
                 .font(.footnote.monospacedDigit())
             Slider(

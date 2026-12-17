@@ -20,6 +20,8 @@ int hv_disk_read(HvDisk *d, uint64_t off, void *buf, uint64_t len);
 /* Borrow the spans for one positional read, restoring descriptors after any short read. */
 int hv_disk_readv(HvDisk *d, uint64_t off, struct iovec *spans, int count);
 int hv_disk_write(HvDisk *d, uint64_t off, const void *buf, uint64_t len);
+/* Borrow the spans for one positional write, restoring descriptors after a short write. */
+int hv_disk_writev(HvDisk *d, uint64_t off, struct iovec *spans, int count);
 int hv_disk_flush(HvDisk *d);
 int hv_disk_sync(HvDisk *d);
 

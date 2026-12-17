@@ -13,7 +13,7 @@ static uint8_t code_pages[sizeof memory / (1 << HV_TLB_PAGE_BITS)];
 static uint8_t image[1u << 20];
 static unsigned writes;
 static const void *last_write_source;
-static int read_spans, dma_writes;
+static int read_spans, write_spans, dma_writes;
 static uint64_t dma_bytes;
 
 HvRam *hv_ram_lookup(HvMachine *m, uint64_t pa) {
@@ -61,6 +61,15 @@ int hv_disk_write(HvDisk *disk, uint64_t off, const void *buf, uint64_t len) {
     writes++;
     last_write_source = buf;
     memcpy(image + off, buf, len);
+    return 0;
+}
+
+int hv_disk_writev(HvDisk *disk, uint64_t off, struct iovec *spans, int count) {
+    write_spans = count;
+    for (int i = 0; i < count; i++) {
+        hv_disk_write(disk, off, spans[i].iov_base, spans[i].iov_len);
+        off += spans[i].iov_len;
+    }
     return 0;
 }
 
@@ -125,7 +134,7 @@ int main(void) {
     assert(memcmp(image, memory + 0x8000, 8192) == 0);
 
     assert(submit(nv, 1, 0, 8192, RAM_BASE + 0x4000, RAM_BASE + 0x7000) == 0);
-    assert(last_write_source == nv->io_buf);
+    assert(write_spans == 2 && !nv->io_buf);
     assert(memcmp(image, memory + 0x4000, 4096) == 0);
     assert(memcmp(image + 4096, memory + 0x7000, 4096) == 0);
     assert(submit(nv, 2, 0, 8192, RAM_BASE + 0x8000, RAM_BASE + 0xa000) == 0);
@@ -137,7 +146,7 @@ int main(void) {
     memcpy(memory + 0x5000, prp_list, sizeof prp_list);
     memset(memory + 0xb000, 0x8a, 4096);
     assert(submit(nv, 1, 0, 12288, RAM_BASE + 0x4000, RAM_BASE + 0x5000) == 0);
-    assert(last_write_source == nv->io_buf);
+    assert(write_spans == 3 && !nv->io_buf);
     assert(memcmp(image, memory + 0x4000, 4096) == 0);
     assert(memcmp(image + 4096, memory + 0x7000, 4096) == 0);
     assert(memcmp(image + 8192, memory + 0xb000, 4096) == 0);

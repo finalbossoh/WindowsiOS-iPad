@@ -392,41 +392,44 @@ typedef struct {
     uint64_t addresses[NVME_MAX_PRP_SPANS];
     HvRam *last_ram;
     int count;
-} NvmeRead;
+    int to_guest;
+} NvmeVector;
 
-static int map_read_span(HvNvme *nv, uint64_t pa, uint32_t len, void *opaque) {
-    NvmeRead *read = opaque;
+static int map_guest_span(HvNvme *nv, uint64_t pa, uint32_t len, void *opaque) {
+    NvmeVector *vector = opaque;
     HvRam *ram = hv_ram_lookup(nv->m, pa);
-    if (!ram || ram->readonly || len > ram->size - (pa - ram->pa)) return -1;
-    if (nv->m->watch_pa && nv->m->watch_pa - pa < len) return -1;
-    /* Keep the regular write path for live translated code. It invalidates
-       the affected blocks before copying, just like any guest RAM write. */
-    uint64_t first_page = (pa - ram->pa) >> HV_TLB_PAGE_BITS;
-    uint64_t last_page = (pa - ram->pa + len - 1) >> HV_TLB_PAGE_BITS;
-    for (uint64_t page = first_page; page <= last_page; page++)
-        if (__atomic_load_n(&ram->code_pages[page], __ATOMIC_ACQUIRE)) return -1;
-    if (read->count && ram == read->last_ram) {
-        int previous = read->count - 1;
-        if (pa - read->addresses[previous] == read->iov[previous].iov_len) {
-            read->iov[previous].iov_len += len;
+    if (!ram || len > ram->size - (pa - ram->pa)) return -1;
+    if (vector->to_guest) {
+        if (ram->readonly || (nv->m->watch_pa && nv->m->watch_pa - pa < len)) return -1;
+        /* A write to live guest code needs the regular invalidation path. */
+        uint64_t first_page = (pa - ram->pa) >> HV_TLB_PAGE_BITS;
+        uint64_t last_page = (pa - ram->pa + len - 1) >> HV_TLB_PAGE_BITS;
+        for (uint64_t page = first_page; page <= last_page; page++)
+            if (__atomic_load_n(&ram->code_pages[page], __ATOMIC_ACQUIRE)) return -1;
+    }
+    if (vector->count && ram == vector->last_ram) {
+        int previous = vector->count - 1;
+        if (pa - vector->addresses[previous] == vector->iov[previous].iov_len) {
+            vector->iov[previous].iov_len += len;
             return 0;
         }
     }
-    if (read->count == NVME_MAX_PRP_SPANS) return -1;
-    int i = read->count++;
-    read->addresses[i] = pa;
-    read->iov[i] = (struct iovec){.iov_base = ram->host + (pa - ram->pa), .iov_len = len};
-    read->last_ram = ram;
+    if (vector->count == NVME_MAX_PRP_SPANS) return -1;
+    int i = vector->count++;
+    vector->addresses[i] = pa;
+    vector->iov[i] = (struct iovec){.iov_base = ram->host + (pa - ram->pa), .iov_len = len};
+    vector->last_ram = ram;
     return 0;
 }
 
 static int read_into_guest(HvNvme *nv, const NvmeCmd *cmd, uint64_t off, uint32_t bytes) {
     /* Snapshot and validate every span before the disk call. A short file read
        can still have written part of the target, so invalidate code either way. */
-    NvmeRead read;
+    NvmeVector read;
     read.count = 0;
     read.last_ram = NULL;
-    if (visit_prps(nv, cmd->prp1, cmd->prp2, bytes, map_read_span, &read) == 0) {
+    read.to_guest = 1;
+    if (visit_prps(nv, cmd->prp1, cmd->prp2, bytes, map_guest_span, &read) == 0) {
         int result = hv_disk_readv(nv->disk, off, read.iov, read.count);
         for (int i = 0; i < read.count; i++)
             hv_dma_written(nv->m, read.addresses[i], read.iov[i].iov_len);
@@ -437,17 +440,17 @@ static int read_into_guest(HvNvme *nv, const NvmeCmd *cmd, uint64_t off, uint32_
     return nvme_dma_prp(nv, cmd->prp1, cmd->prp2, buf, bytes, 1);
 }
 
-/* Guest-to-disk writes can use one RAM span directly when all bytes fit in
- * PRP1 or the next page is a contiguous PRP2. PRP lists keep the bounce path. */
-static uint8_t *contiguous_write_buffer(HvNvme *nv, const NvmeCmd *cmd, uint32_t bytes) {
-    uint64_t pa = cmd->prp1;
-    uint32_t ps = page_size_of(nv);
-    uint32_t first = ps - (uint32_t)(pa & (ps - 1));
-    HvRam *ram = hv_ram_lookup(nv->m, pa);
-    if (!ram || bytes > ram->size - (pa - ram->pa)) return NULL;
-    if (bytes > first && (bytes - first > ps || (cmd->prp2 & ~((uint64_t)ps - 1)) != pa + first))
-        return NULL;
-    return ram->host + (pa - ram->pa);
+static int write_from_guest(HvNvme *nv, const NvmeCmd *cmd, uint64_t off, uint32_t bytes) {
+    NvmeVector write;
+    write.count = 0;
+    write.last_ram = NULL;
+    write.to_guest = 0;
+    if (visit_prps(nv, cmd->prp1, cmd->prp2, bytes, map_guest_span, &write) == 0)
+        return hv_disk_writev(nv->disk, off, write.iov, write.count);
+
+    uint8_t *buf = ensure_io_buf(nv, bytes);
+    if (!buf || nvme_dma_prp(nv, cmd->prp1, cmd->prp2, buf, bytes, 0) != 0) return -1;
+    return hv_disk_write(nv->disk, off, buf, bytes);
 }
 
 static void process_io_cmd(HvNvme *nv, HvNvmeSq *sq, uint16_t sqid, const NvmeCmd *cmd) {
@@ -494,15 +497,7 @@ static void process_io_cmd(HvNvme *nv, HvNvmeSq *sq, uint16_t sqid, const NvmeCm
             break;
         }
 
-        uint8_t *buf = contiguous_write_buffer(nv, cmd, bytes);
-        if (!buf) {
-            buf = ensure_io_buf(nv, bytes);
-            if (!buf || nvme_dma_prp(nv, cmd->prp1, cmd->prp2, buf, bytes, 0) != 0) {
-                status = 0x0004;
-                break;
-            }
-        }
-        if (hv_disk_write(nv->disk, off, buf, bytes) != 0) status = 0x0004;
+        if (write_from_guest(nv, cmd, off, bytes) != 0) status = 0x0004;
         else nv->wr_bytes += bytes;
         break;
     }

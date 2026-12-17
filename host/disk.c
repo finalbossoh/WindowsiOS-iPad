@@ -40,8 +40,8 @@ int hv_disk_read(HvDisk *d, uint64_t off, void *buf, uint64_t len) {
     return 0;
 }
 
-int hv_disk_readv(HvDisk *d, uint64_t off, struct iovec *spans, int count) {
-    if (off > d->size || count < 1) return -1;
+static int disk_vector(HvDisk *d, uint64_t off, struct iovec *spans, int count, int writing) {
+    if ((writing && d->readonly) || off > d->size || count < 1) return -1;
     uint64_t left = d->size - off;
     for (int i = 0; i < count; i++) {
         if (!spans[i].iov_len || spans[i].iov_len > left) return -1;
@@ -52,7 +52,9 @@ int hv_disk_readv(HvDisk *d, uint64_t off, struct iovec *spans, int count) {
         struct iovec first = spans[0];
         spans[0].iov_base = (uint8_t *)first.iov_base + skip;
         spans[0].iov_len = first.iov_len - skip;
-        ssize_t n = preadv(d->fd, spans, count, (off_t)(d->offset + off));
+        off_t position = (off_t)(d->offset + off);
+        ssize_t n = writing ? pwritev(d->fd, spans, count, position)
+                            : preadv(d->fd, spans, count, position);
         spans[0] = first;
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return -1;
@@ -64,9 +66,18 @@ int hv_disk_readv(HvDisk *d, uint64_t off, struct iovec *spans, int count) {
             count--;
         }
     }
-    if (count)
-        return hv_disk_read(d, off, (uint8_t *)spans[0].iov_base + skip, spans[0].iov_len - skip);
-    return 0;
+    if (!count) return 0;
+    uint8_t *base = (uint8_t *)spans[0].iov_base + skip;
+    size_t remaining = spans[0].iov_len - skip;
+    return writing ? hv_disk_write(d, off, base, remaining) : hv_disk_read(d, off, base, remaining);
+}
+
+int hv_disk_readv(HvDisk *d, uint64_t off, struct iovec *spans, int count) {
+    return disk_vector(d, off, spans, count, 0);
+}
+
+int hv_disk_writev(HvDisk *d, uint64_t off, struct iovec *spans, int count) {
+    return disk_vector(d, off, spans, count, 1);
 }
 
 int hv_disk_write(HvDisk *d, uint64_t off, const void *buf, uint64_t len) {
@@ -74,6 +85,7 @@ int hv_disk_write(HvDisk *d, uint64_t off, const void *buf, uint64_t len) {
     const uint8_t *p = buf;
     while (len) {
         ssize_t n = pwrite(d->fd, p, len, (off_t)(d->offset + off));
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return -1;
         p += n;
         off += (uint64_t)n;

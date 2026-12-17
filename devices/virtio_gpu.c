@@ -9,6 +9,8 @@
 #define MAX_CTX 128
 #define MAX_PENDING 512
 #define MAX_COMMAND (16u << 20)
+#define COMMAND_CACHE_LIMIT (1u << 20)
+#define QUEUE_BATCH 64
 #define MAX_BACKING 65536
 #define SCANOUT_HISTORY 16
 #define MAX_GPU_BYTES (UINT64_C(2) << 30)
@@ -50,6 +52,8 @@ struct HvVirtioGpu {
     uint64_t control_errors;
     uint32_t last_command;
     uint32_t last_failed_command, last_error;
+    uint8_t *command_buffer;
+    size_t command_buffer_size;
     pthread_mutex_t fence_mu;
     Pending *pending, *pending_tail;
     unsigned pending_count;
@@ -58,6 +62,7 @@ struct HvVirtioGpu {
     uint64_t scanout_revision, cursor_revision, cursor_image_revision;
     WinFrameRect scanout_damage[SCANOUT_HISTORY];
     int frame_ready;
+    int readback_pending;
     int reset_pending;
     void *texture;
     uint32_t cursor_id, cursor_x, cursor_y, hot_x, hot_y;
@@ -114,6 +119,7 @@ static void clear_scanout(HvVirtioGpu *g) {
     g->texture = NULL;
     g->scanout = 0;
     g->frame_ready = 0;
+    g->readback_pending = 0;
     g->publish_fence = 0;
     g->generation++;
 }
@@ -127,6 +133,29 @@ static void publish_scanout(HvVirtioGpu *g, WinFrameRect damage) {
     g->publish_fence = 0;
     g->scanout_revision++;
     g->scanout_damage[g->scanout_revision % SCANOUT_HISTORY] = damage.width ? damage : full_scanout(g);
+}
+
+static void update_scanout(HvVirtioGpu *g, WinFrameRect damage) {
+    Resource *r = resource(g, g->scanout);
+    g->publish_fence = 0;
+    if (r && r->blob == 2 && !g->texture && r->pixels) {
+        g->readback_pending = 1;
+        return;
+    }
+    publish_scanout(g, damage);
+}
+
+static void readback_scanout(HvVirtioGpu *g) {
+    if (!g->readback_pending || g->publish_fence) return;
+    g->readback_pending = 0;
+    Resource *r = resource(g, g->scanout);
+    if (g->backend.readback(g->backend.opaque, r->id, r->width, r->height, r->width * 4, r->pixels)) {
+        g->control_errors++;
+        g->last_failed_command = 0x104; /* scanout readback after a host fence */
+        g->last_error = BAD;
+        return;
+    }
+    publish_scanout(g, (WinFrameRect){0});
 }
 static void unmap(HvVirtioGpu *g, Resource *r) {
     if (r->map) {
@@ -260,7 +289,7 @@ static void retire(HvVirtioGpu *g) {
         g->pending_count--;
         if (p->publish && p->token == g->publish_fence) {
             if (u32(p->response) == OK)
-                publish_scanout(g, (WinFrameRect){0});
+                update_scanout(g, (WinFrameRect){0});
             else
                 g->publish_fence = 0;
         }
@@ -410,8 +439,6 @@ static uint32_t command(HvVirtioGpu *g, const uint8_t *p, size_t n, uint8_t *out
                     r->pixels = malloc((size_t)r->size);
                 if (!r->pixels)
                     return OOM;
-                if (g->backend.readback(g->backend.opaque, id, w, h, w * 4, r->pixels))
-                    return BAD;
             }
         }
         clear_scanout(g);
@@ -429,9 +456,6 @@ static uint32_t command(HvVirtioGpu *g, const uint8_t *p, size_t n, uint8_t *out
     case 0x104:
         NEED(48);
         RES(u32(p + 40));
-        if (r->blob == 2 && g->scanout == r->id && !g->texture && r->pixels &&
-            g->backend.readback(g->backend.opaque, r->id, r->width, r->height, r->width * 4, r->pixels))
-            return BAD;
         /* 2D pixels are published by TRANSFER_TO_HOST_2D. The duplicate
            RESOURCE_FLUSH is still acknowledged. Renderer surfaces need a fence. */
         *scanout_changed = r->blob && r->id == g->scanout;
@@ -742,11 +766,24 @@ static uint32_t command(HvVirtioGpu *g, const uint8_t *p, size_t n, uint8_t *out
 #undef NEED
 #undef RES
 }
+static uint8_t *command_buffer(HvVirtioGpu *g, size_t bytes) {
+    if (bytes > COMMAND_CACHE_LIMIT) return malloc(bytes);
+    if (bytes > g->command_buffer_size) {
+        size_t size = g->command_buffer_size ? g->command_buffer_size : 1024;
+        while (size < bytes) size *= 2;
+        uint8_t *buffer = realloc(g->command_buffer, size);
+        if (!buffer) return NULL;
+        g->command_buffer = buffer;
+        g->command_buffer_size = size;
+    }
+    return g->command_buffer;
+}
+
 static void drain_queue(HvVirtio *v, int qi) {
     HvVirtioGpu *g = v->dev;
     HvVirtqElem e;
     int popped;
-    for (unsigned batch = 0; batch < 128 && (popped = hv_virtq_pop(v, qi, &e)) != 0; batch++) {
+    for (unsigned batch = 0; batch < QUEUE_BATCH && (popped = hv_virtq_pop(v, qi, &e)) != 0; batch++) {
         if (qi == 1) {
             uint8_t p[56];
             if (popped > 0 && hv_virtq_read(v, &e, 0, p, sizeof p) == sizeof p &&
@@ -787,7 +824,7 @@ static void drain_queue(HvVirtio *v, int qi) {
             memcpy(out, header, 24);
             w32(out + 4, u32(header + 4) & 3u);
             uint8_t local[512];
-            uint8_t *p = readable <= sizeof local ? local : malloc((size_t)readable);
+            uint8_t *p = readable <= sizeof local ? local : command_buffer(g, (size_t)readable);
             if (!p)
                 status = OOM;
             else {
@@ -796,8 +833,7 @@ static void drain_queue(HvVirtio *v, int qi) {
                 if (!(u32(header + 4) & ~3u) &&
                     hv_virtq_read(v, &e, sizeof header, p + sizeof header, body) == body)
                     status = command(g, p, (size_t)readable, out, &size, &scanout_changed, &damage);
-                if (p != local)
-                    free(p);
+                if (readable > COMMAND_CACHE_LIMIT) free(p);
             }
         }
         if (writable < size) {
@@ -819,7 +855,7 @@ static void drain_queue(HvVirtio *v, int qi) {
                 ctx = r->owner;
                 publish = 1;
             } else
-                publish_scanout(g, damage);
+                update_scanout(g, damage);
         }
         if (status == OK && context(g, ctx) && (flags & 1)) {
             uint32_t ring = (flags & 2) ? header[20] : 0;
@@ -989,10 +1025,12 @@ void hv_virtio_gpu_poll(HvVirtioGpu *g) {
     }
     retire(g);
     if (g->vio.status & 4)
-        for (int qi = 0; qi < 2; qi++)
+        for (int qi = 1; qi >= 0; qi--)
             if (g->vio.q[qi].enabled)
                 drain_queue(&g->vio, qi);
     retire(g);
+    /* A single readback covers all completed updates to the current scanout. */
+    readback_scanout(g);
 }
 void hv_virtio_gpu_destroy(HvVirtioGpu *g) {
     if (!g)
@@ -1002,6 +1040,7 @@ void hv_virtio_gpu_destroy(HvVirtioGpu *g) {
         g->vio.pci.bus->dev[g->vio.pci.slot] = NULL;
     perform_reset(&g->vio);
     g->backend.destroy(g->backend.opaque);
+    free(g->command_buffer);
     pthread_mutex_destroy(&g->fence_mu);
     free(g);
 }

@@ -676,6 +676,13 @@ int main(void) {
     ok(g, 48);
     assert(fake.readbacks == 2 && hv_virtio_gpu_frame_blit(g, &frame, pixels, sizeof pixels, 256) &&
            pixels[0] == 0x91);
+    /* Multiple desktop refreshes in one GPU poll share a single readback. */
+    before = used(0);
+    queue_request(0, 48, 4096);
+    queue_request(0, 48, 4096);
+    kick(0);
+    poll_device(g);
+    assert(used(0) == before + 2 && fake.readbacks == 3);
     begin(0x209, 0);
     w32(request + 24, 9);
     ok(g, 32);

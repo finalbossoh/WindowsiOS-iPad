@@ -42,6 +42,8 @@ Metal은 VirtIO 화면 또는 커서의 상태가 바뀌거나 표시 영역이 
 
 VirtIO GPU에 처리할 명령, 펜스 또는 리셋이 없으면 Metal 렌더러 폴링을 건너뜁니다. 다른 vCPU의 그래픽 명령이나 비동기 펜스 완료는 렌더러를 담당하는 vCPU를 깨웁니다. CPU에서 복사하는 VirtIO 화면은 지원되는 경우 Metal 텍스처의 공유 버퍼에 직접 써서 중간 복사를 줄입니다.
 
+iPad용 화면 셰이더는 Xcode 빌드 중에 컴파일합니다. 2D 화면은 변경된 영역만 공유 버퍼로 복사하고, 포인터가 이동하면 커서 텍스처를 재사용합니다. Windows가 부팅 디스크를 읽을 때 NVMe는 검증된 RAM 영역에 데이터를 직접 읽어 들입니다. [Metal 셰이더 라이브러리](https://developer.apple.com/documentation/metal/shader-libraries)
+
 ## 가상 CPU 선택
 
 iPad 부팅 화면의 **Guest CPU**에서 가상 CPU 수를 조절합니다. 기본값은 4개입니다. iPadOS가 보고한 활성 프로세서 수에서 하나를 뺀 값을 상한으로 삼고, 2~8개 범위에서 설정합니다. 선택한 값은 다음 부팅에도 유지됩니다. 부팅 시 활성 프로세서 수가 줄었다면 그때의 상한을 적용합니다. 실제 적용된 개수는 부팅 상태와 `boot_status.txt`의 `cpus`에서 확인할 수 있습니다.

@@ -25,8 +25,13 @@ int hv_virtio_gpu_frame_info(HvVirtioGpu *, WinRamfb *);
 void hv_virtio_gpu_revisions(const HvVirtioGpu *, uint64_t *scanout, uint64_t *cursor);
 void hv_virtio_gpu_get_stats(const HvVirtioGpu *, HvVirtioGpuStats *);
 int hv_virtio_gpu_frame_blit(HvVirtioGpu *, const WinRamfb *, void *, size_t, size_t);
+/* Update an existing copy of this frame. Zero previous_revision or changing
+ * frame identity forces a full upload. Call under the device lock. */
+int hv_virtio_gpu_frame_update(HvVirtioGpu *, const WinRamfb *, uint64_t previous_frame,
+                               uint64_t previous_revision, void *, size_t, size_t);
 /* Borrowed until scanout changes or destruction; retain before unlocking. */
 void *hv_virtio_gpu_metal_texture(HvVirtioGpu *, const WinRamfb *);
-/* BGRA 64x64 cursor, and x/y/hot_x/hot_y in guest pixels. */
+uint64_t hv_virtio_gpu_cursor_image_revision(const HvVirtioGpu *);
+/* BGRA 64x64 cursor, and x/y/hot_x/hot_y in guest pixels. Pass NULL to omit pixels. */
 int hv_virtio_gpu_cursor(HvVirtioGpu *, void *, size_t, int32_t position[4]);
 #endif

@@ -487,13 +487,16 @@ int main(void) {
     w32(request + 32, 64);
     w32(request + 36, 64);
     ok(g, 40);
-    memset(ram + 0x40000, 0x96, sizeof pixels);
     begin(0x106, 0);
     w32(request + 24, 2);
-    w32(request + 28, 1);
-    w64(request + 32, WINVIRT_RAM_PA + 0x40000);
-    w32(request + 40, sizeof pixels);
-    ok(g, 48);
+    w32(request + 28, 4);
+    for (unsigned i = 0; i < 4; i++) {
+        unsigned addr = 0x40000 + i * 0x4000;
+        memset(ram + addr, 0x96, 4096);
+        w64(request + 32 + 16 * i, WINVIRT_RAM_PA + addr);
+        w32(request + 40 + 16 * i, 4096);
+    }
+    ok(g, 96);
     begin(0x105, 0);
     w32(request + 32, 64);
     w32(request + 36, 64);
@@ -506,6 +509,52 @@ int main(void) {
     ok(g, 48);
     assert(hv_virtio_gpu_frame_info(g, &frame) == 1 &&
            hv_virtio_gpu_frame_blit(g, &frame, pixels, sizeof pixels, 256) && pixels[0] == 0x96);
+    for (unsigned i = 0; i < sizeof pixels; i++) assert(pixels[i] == 0x96);
+
+    uint64_t uploaded;
+    hv_virtio_gpu_revisions(g, &uploaded, &cursor_revision);
+    /* At x=62 both rows are partially copied and the source skips to the
+       next noncontiguous backing span between them. */
+    memset(ram + 0x40ff8, 0x74, 8);
+    memset(ram + 0x440f8, 0x25, 8);
+    begin(0x105, 0);
+    w32(request + 24, 62);
+    w32(request + 28, 15);
+    w32(request + 32, 2);
+    w32(request + 36, 2);
+    w64(request + 40, 4088);
+    w32(request + 48, 2);
+    ok(g, 56);
+    memset(aligned_pixels, 0xa5, sizeof aligned_pixels);
+    assert(hv_virtio_gpu_frame_update(g, &frame, frame.addr, uploaded, aligned_pixels,
+                                      sizeof aligned_pixels, 512));
+    assert(aligned_pixels[15 * 512 + 248] == 0x74 && aligned_pixels[16 * 512 + 248] == 0x25);
+    assert(aligned_pixels[15 * 512 + 247] == 0xa5 && aligned_pixels[15 * 512 + 256] == 0xa5);
+    assert(aligned_pixels[17 * 512 + 248] == 0xa5);
+    hv_virtio_gpu_revisions(g, &frame_revision, &cursor_revision);
+    assert(frame_revision == uploaded + 1);
+    w64(request + 40, sizeof pixels - 8);
+    send(g, 0, 56, 4096);
+    assert(r32(reply()) == 0x1205);
+    assert(hv_virtio_gpu_frame_blit(g, &frame, pixels, sizeof pixels, 256) && pixels[4088] == 0x74);
+
+    /* Multiple unseen updates are combined; an upload that is too far behind
+       falls back to the full frame, including unchanged pixels. */
+    begin(0x105, 0);
+    w32(request + 32, 1);
+    w32(request + 36, 1);
+    w32(request + 48, 2);
+    ram[0x40000] = 0x39;
+    ok(g, 56);
+    memset(aligned_pixels, 0xa5, sizeof aligned_pixels);
+    assert(hv_virtio_gpu_frame_update(g, &frame, frame.addr, uploaded, aligned_pixels,
+                                      sizeof aligned_pixels, 512));
+    assert(aligned_pixels[0] == 0x39 && aligned_pixels[16 * 512 + 248] == 0x25);
+    assert(aligned_pixels[17 * 512] == 0xa5);
+    for (unsigned i = 0; i < 16; i++) ok(g, 56);
+    assert(hv_virtio_gpu_frame_update(g, &frame, frame.addr, uploaded, aligned_pixels,
+                                      sizeof aligned_pixels, 512));
+    assert(aligned_pixels[17 * 512] == 0x96);
     begin(0x300, 0);
     w32(request + 28, 45);
     w32(request + 32, 66);
@@ -518,16 +567,45 @@ int main(void) {
            position[1] == 66 && position[2] == 3 && position[3] == 4);
     uint64_t base_frame, base_cursor;
     hv_virtio_gpu_revisions(g, &base_frame, &base_cursor);
+    uint64_t cursor_image = hv_virtio_gpu_cursor_image_revision(g);
     begin(0x301, 0);
     w32(request + 28, 100);
     w32(request + 32, 200);
     send(g, 1, 56, 0);
     assert(hv_virtio_gpu_cursor(g, pixels, sizeof pixels, position) && position[0] == 100);
+    assert(hv_virtio_gpu_cursor(g, NULL, 0, position) && position[1] == 200);
+    assert(hv_virtio_gpu_cursor_image_revision(g) == cursor_image);
     hv_virtio_gpu_revisions(g, &frame_revision, &cursor_revision);
     assert(frame_revision == base_frame && cursor_revision == base_cursor + 1);
     send(g, 1, 56, 0);
     hv_virtio_gpu_revisions(g, &frame_revision, &cursor_revision);
     assert(frame_revision == base_frame && cursor_revision == base_cursor + 1);
+
+    /* A crop translates resource-space damage into scanout coordinates. */
+    begin(0x103, 0);
+    w32(request + 24, 8);
+    w32(request + 28, 8);
+    w32(request + 32, 32);
+    w32(request + 36, 32);
+    w32(request + 44, 2);
+    ok(g, 48);
+    assert(hv_virtio_gpu_frame_info(g, &frame) == 1 && frame.width == 32 && frame.height == 32);
+    hv_virtio_gpu_revisions(g, &uploaded, &cursor_revision);
+    begin(0x105, 0);
+    w32(request + 24, 6);
+    w32(request + 28, 7);
+    w32(request + 32, 4);
+    w32(request + 36, 2);
+    w64(request + 40, 7 * 256 + 6 * 4);
+    w32(request + 48, 2);
+    memset(ram + 0x40000 + 8 * 256 + 6 * 4, 0x51, 16);
+    ok(g, 56);
+    memset(aligned_pixels, 0xa5, sizeof aligned_pixels);
+    assert(hv_virtio_gpu_frame_update(g, &frame, frame.addr, uploaded, aligned_pixels,
+                                      sizeof aligned_pixels, 512));
+    assert(aligned_pixels[0] == 0x51 && aligned_pixels[7] == 0x51 && aligned_pixels[8] == 0xa5);
+    assert(aligned_pixels[512] == 0xa5);
+
     /* Windows' GDI path uses a typed 3D resource and a VirGL shadow context. */
     begin(0x200, 4);
     w32(request + 24, 4);

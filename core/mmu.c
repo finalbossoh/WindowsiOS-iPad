@@ -147,6 +147,8 @@ void hv_tlb_flush(HvCpu *cpu) {
     memset(cpu->tlb, 0x80, sizeof cpu->tlb);
     cpu->nuser_fills = 0;
     cpu->nkernel_fills = 0;
+    memset(cpu->user_fill_bits, 0, sizeof cpu->user_fill_bits);
+    memset(cpu->kernel_fill_bits, 0, sizeof cpu->kernel_fill_bits);
     hv_tlb_stash_drop(cpu, -1);
     if (cpu->pc_state) {
         memset(cpu->pc_state->large_2m_bloom, 0, sizeof cpu->pc_state->large_2m_bloom);
@@ -381,12 +383,15 @@ void hv_tlb_flush_user(HvCpu *cpu) {
     cpu->nuser_fills = 0;
     if (n <= HV_USER_FILLS) {
         for (uint32_t k = 0; k < n; k++) {
-            HvTlbEntry *e = &cpu->tlb[0] + cpu->user_fills[k];
+            uint16_t code = cpu->user_fills[k];
+            cpu->user_fill_bits[code >> 6] = 0;
+            HvTlbEntry *e = &cpu->tlb[0] + code;
             uint64_t tag = e->read_tag != HV_TLB_INVALID ? e->read_tag + HV_TLB_ADJ : e->exec_tag != HV_TLB_INVALID ? hv_exec_key(e->exec_tag, e->addend) : e->write_tag + HV_TLB_ADJ;
             if (e->read_tag != HV_TLB_INVALID || e->exec_tag != HV_TLB_INVALID || e->write_tag != HV_TLB_INVALID) if (!((tag >> 55) & 1)) memset(e, 0x80, sizeof *e); /* the slot may hold a kernel page by now */
         }
         return;
     }
+    memset(cpu->user_fill_bits, 0, sizeof cpu->user_fill_bits);
     for (int t = 0; t < 3; t++)
         for (uint32_t i = 0; i < HV_TLB_SIZE; i++) {
             HvTlbEntry *e = hv_tlb_ent(cpu, i, t);
@@ -715,6 +720,17 @@ void hv_kva_hist_dump(FILE *f) {
         if (kva_fills[g]) fprintf(f, "kva gb %d fills %llu pages %llu\n", g, (unsigned long long)kva_fills[g], (unsigned long long)kva_pages_n[g]);
 }
 
+static inline void note_fill(uint32_t code, uint64_t *bits, uint16_t *slots, uint32_t *count, uint32_t cap) {
+    uint32_t n = *count;
+    if (n > cap) return;
+    uint64_t mask = 1ull << (code & 63);
+    uint64_t *word = &bits[code >> 6];
+    if (*word & mask) return;
+    *word |= mask;
+    if (n < cap) slots[n] = (uint16_t)code;
+    *count = n + 1;
+}
+
 static void tlb_fill(HvCpu *cpu, uint64_t va, int el, const HvWalk *w) {
     if ((va >> 55) & 1) kva_note(va & ~(uint64_t)PAGE_MASK);
     if (w->block_size < (1ull << HV_TLB_PAGE_BITS)) return; /* smaller guest pages: slow path only */
@@ -726,13 +742,12 @@ static void tlb_fill(HvCpu *cpu, uint64_t va, int el, const HvWalk *w) {
     uint64_t page_va = va & ~PAGE_MASK;
     int table = hv_tlb_table(cpu, el);
     uint32_t slot = (uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
-    HvTlbEntry *e = hv_tlb_ent(cpu, slot, table);
+    uint32_t code = hv_tlb_code(slot, table);
+    HvTlbEntry *e = &cpu->tlb[code];
     if (!((page_va >> 55) & 1)) {
-        if (cpu->nuser_fills < HV_USER_FILLS) cpu->user_fills[cpu->nuser_fills] = (uint16_t)hv_tlb_code(slot, table);
-        if (cpu->nuser_fills <= HV_USER_FILLS) cpu->nuser_fills++;
+        note_fill(code, cpu->user_fill_bits, cpu->user_fills, &cpu->nuser_fills, HV_USER_FILLS);
     } else {
-        if (cpu->nkernel_fills < HV_KERNEL_FILLS) cpu->kernel_fills[cpu->nkernel_fills] = (uint16_t)hv_tlb_code(slot, table);
-        if (cpu->nkernel_fills <= HV_KERNEL_FILLS) cpu->nkernel_fills++;
+        note_fill(code, cpu->kernel_fill_bits, cpu->kernel_fills, &cpu->nkernel_fills, HV_KERNEL_FILLS);
     }
     e->addend = (int64_t)((uint64_t)(uintptr_t)(ram->host + (page_pa - ram->pa)) - page_va);
     e->read_tag = w->r ? page_va - HV_TLB_ADJ : HV_TLB_INVALID;
@@ -743,7 +758,7 @@ static void tlb_fill(HvCpu *cpu, uint64_t va, int el, const HvWalk *w) {
         e->write_tag = HV_TLB_INVALID;
     if (cpu->m->watch_pa && (cpu->m->watch_pa & ~PAGE_MASK) == page_pa) e->write_tag = HV_TLB_INVALID;
     e->exec_tag = w->x ? hv_exec_key(page_va, e->addend) : HV_TLB_INVALID;
-    if (e->write_tag != HV_TLB_INVALID) write_guard(cpu, ram, pg, hv_tlb_code(slot, table), e);
+    if (e->write_tag != HV_TLB_INVALID) write_guard(cpu, ram, pg, code, e);
     if ((cpu->sctlr_el1 & 1) && w->block_size > (1ull << HV_TLB_PAGE_BITS) && cpu->pc_state) {
         if (w->block_size <= (1ull << 21)) {
             uint32_t h = hv_large_2m_bit(page_va);
@@ -1073,11 +1088,14 @@ void hv_tlb_flush_kernel(HvCpu *cpu) {
     cpu->nkernel_fills = 0;
     if (n <= HV_KERNEL_FILLS) {
         for (uint32_t k = 0; k < n; k++) {
-            HvTlbEntry *e = &cpu->tlb[0] + cpu->kernel_fills[k];
+            uint16_t code = cpu->kernel_fills[k];
+            cpu->kernel_fill_bits[code >> 6] = 0;
+            HvTlbEntry *e = &cpu->tlb[0] + code;
             if (kernel_entry(e)) memset(e, 0x80, sizeof *e);
         }
         return;
     }
+    memset(cpu->kernel_fill_bits, 0, sizeof cpu->kernel_fill_bits);
     for (int t = 0; t < 3; t++)
         for (uint32_t i = 0; i < HV_TLB_SIZE; i++) {
             HvTlbEntry *e = hv_tlb_ent(cpu, i, t);
@@ -1134,6 +1152,7 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
     if (n <= HV_USER_FILLS) {
         for (uint32_t i = 0; i < n; i++) {
             uint16_t code = cpu->user_fills[i];
+            cpu->user_fill_bits[code >> 6] = 0;
             HvTlbEntry *e = &cpu->tlb[0] + code;
             if (!user_entry(e)) continue; /* the slot may hold a kernel page by now */
             if (s) {
@@ -1143,6 +1162,7 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
             memset(e, 0x80, sizeof *e);
         }
     } else {
+        memset(cpu->user_fill_bits, 0, sizeof cpu->user_fill_bits);
         for (uint32_t i = 0; i < HV_TLB_SIZE; i++)
             for (int t = 0; t < 3; t++)
                 if (user_entry(hv_tlb_ent(cpu, i, t))) memset(hv_tlb_ent(cpu, i, t), 0x80, sizeof(HvTlbEntry));
@@ -1162,7 +1182,7 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
             for (uint32_t j = 0; j < r->n; j++) {
                 HvTlbEntry *e = &cpu->tlb[0] + r->slot[j];
                 *e = r->ent[j];
-                cpu->user_fills[cpu->nuser_fills++] = r->slot[j];
+                note_fill(r->slot[j], cpu->user_fill_bits, cpu->user_fills, &cpu->nuser_fills, HV_USER_FILLS);
                 if (e->write_tag != HV_TLB_INVALID) {
                     const uint8_t *host = (const uint8_t *)(uintptr_t)(e->write_tag + HV_TLB_ADJ + e->addend);
                     HvRam *ram = ram_of_host(m, host);

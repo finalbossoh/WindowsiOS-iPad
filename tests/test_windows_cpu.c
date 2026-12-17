@@ -144,9 +144,19 @@ static void test_write_hints(void) {
         hv_tlb_protect_code_page(&cpu, ram, 0);
         assert(!hints[i] && hv_tlb_ent(&cpu, 1, 0)->write_tag == HV_TLB_INVALID);
     }
+    cpu.index = 0;
+    for (int i = 0; i < HV_USER_FILLS * 2; i++) {
+        uint64_t pa;
+        assert(!hv_mmu_access(&cpu, ram->pa, HV_ACC_READ, 0, &pa));
+    }
+    assert(cpu.nuser_fills == 1);
+    hv_tlb_flush_user(&cpu);
+    assert(!cpu.nuser_fills && hv_tlb_ent(&cpu, 1, 0)->read_tag == HV_TLB_INVALID);
+    uint64_t pa;
+    assert(!hv_mmu_access(&cpu, ram->pa, HV_ACC_READ, 0, &pa) && cpu.nuser_fills == 1);
+    hv_tlb_flush(&cpu);
     machine.nram = 0;
     *ram = (HvRam){0};
-    cpu.index = 0;
 }
 
 static void benchmark(void) {

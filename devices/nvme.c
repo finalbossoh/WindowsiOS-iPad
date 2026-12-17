@@ -6,6 +6,7 @@
 
 #define NVME_BAR_SIZE 0x4000
 #define NVME_MAX_XFER (2u << 20) /* 2 MB MDTS */
+#define NVME_MAX_PRP_SPANS (NVME_MAX_XFER / 4096 + 1) /* first PRP can start mid-page */
 
 typedef struct NvmeCmd {
     uint8_t  opc;
@@ -39,34 +40,32 @@ static uint32_t page_size_of(const HvNvme *nv) {
     return 1u << (12 + mps);
 }
 
-/* Transfer `len` bytes between `buf` and guest PRP1/PRP2/PRP-list. */
-static int nvme_dma_prp(HvNvme *nv, uint64_t prp1, uint64_t prp2, void *buf, uint32_t len, int to_guest) {
+typedef int (*NvmeSpan)(HvNvme *, uint64_t, uint32_t, void *);
+
+/* PRP1, PRP2 and chained PRP lists describe the same spans for DMA and file I/O. */
+static inline int visit_prps(HvNvme *nv, uint64_t prp1, uint64_t prp2, uint32_t len,
+                             NvmeSpan span, void *opaque) {
     if (!len) return 0;
     uint32_t ps = page_size_of(nv);
     uint64_t pmask = ~((uint64_t)ps - 1);
-    uint8_t *p = buf;
 
     /* First segment: from prp1 (may have intra-page offset) */
     uint32_t off1 = (uint32_t)(prp1 & (ps - 1));
     uint32_t chunk = ps - off1;
     if (chunk > len) chunk = len;
-    int rc = to_guest ? hv_phys_write(nv->m, prp1, p, chunk)
-                      : hv_phys_read(nv->m, prp1, p, chunk);
-    if (rc != 0) return -1;
-    p += chunk;
+    if (span(nv, prp1, chunk, opaque) != 0) return -1;
     len -= chunk;
     if (!len) return 0;
 
     /* Second segment: if remaining fits in a single page, prp2 IS that page PA */
     if (len <= ps) {
-        uint64_t pa = prp2 & pmask;
-        return to_guest ? hv_phys_write(nv->m, pa, p, len)
-                        : hv_phys_read(nv->m, pa, p, len);
+        return span(nv, prp2 & pmask, len, opaque);
     }
 
     /* Otherwise prp2 points to a PRP list of 64-bit page addresses */
     uint64_t list_pa = prp2;
     uint32_t list_off = (uint32_t)(list_pa & (ps - 1));
+    if (list_off & 7) return -1;
     list_pa &= pmask;
     while (len > 0) {
         /* If at last 8-byte slot of PRP list page and >1 page remains, chain to next PRP list page */
@@ -82,13 +81,28 @@ static int nvme_dma_prp(HvNvme *nv, uint64_t prp1, uint64_t prp2, void *buf, uin
         list_off += 8;
 
         uint32_t n = len < ps ? len : ps;
-        rc = to_guest ? hv_phys_write(nv->m, entry_pa, p, n)
-                      : hv_phys_read(nv->m, entry_pa, p, n);
-        if (rc != 0) return -1;
-        p += n;
+        if (span(nv, entry_pa, n, opaque) != 0) return -1;
         len -= n;
     }
     return 0;
+}
+
+typedef struct {
+    uint8_t *cursor;
+    int to_guest;
+} NvmeBounce;
+
+static int copy_span(HvNvme *nv, uint64_t pa, uint32_t len, void *opaque) {
+    NvmeBounce *copy = opaque;
+    int result = copy->to_guest ? hv_phys_write(nv->m, pa, copy->cursor, len)
+                                : hv_phys_read(nv->m, pa, copy->cursor, len);
+    copy->cursor += len;
+    return result;
+}
+
+static int nvme_dma_prp(HvNvme *nv, uint64_t prp1, uint64_t prp2, void *buf, uint32_t len, int to_guest) {
+    NvmeBounce copy = {.cursor = buf, .to_guest = to_guest};
+    return visit_prps(nv, prp1, prp2, len, copy_span, &copy);
 }
 
 static void nvme_update_intx(HvNvme *nv) {
@@ -373,6 +387,56 @@ static uint8_t *ensure_io_buf(HvNvme *nv, uint32_t bytes) {
     return nb;
 }
 
+typedef struct {
+    struct iovec iov[NVME_MAX_PRP_SPANS];
+    uint64_t addresses[NVME_MAX_PRP_SPANS];
+    HvRam *last_ram;
+    int count;
+} NvmeRead;
+
+static int map_read_span(HvNvme *nv, uint64_t pa, uint32_t len, void *opaque) {
+    NvmeRead *read = opaque;
+    HvRam *ram = hv_ram_lookup(nv->m, pa);
+    if (!ram || ram->readonly || len > ram->size - (pa - ram->pa)) return -1;
+    if (nv->m->watch_pa && nv->m->watch_pa - pa < len) return -1;
+    /* Keep the regular write path for live translated code. It invalidates
+       the affected blocks before copying, just like any guest RAM write. */
+    uint64_t first_page = (pa - ram->pa) >> HV_TLB_PAGE_BITS;
+    uint64_t last_page = (pa - ram->pa + len - 1) >> HV_TLB_PAGE_BITS;
+    for (uint64_t page = first_page; page <= last_page; page++)
+        if (__atomic_load_n(&ram->code_pages[page], __ATOMIC_ACQUIRE)) return -1;
+    if (read->count && ram == read->last_ram) {
+        int previous = read->count - 1;
+        if (pa - read->addresses[previous] == read->iov[previous].iov_len) {
+            read->iov[previous].iov_len += len;
+            return 0;
+        }
+    }
+    if (read->count == NVME_MAX_PRP_SPANS) return -1;
+    int i = read->count++;
+    read->addresses[i] = pa;
+    read->iov[i] = (struct iovec){.iov_base = ram->host + (pa - ram->pa), .iov_len = len};
+    read->last_ram = ram;
+    return 0;
+}
+
+static int read_into_guest(HvNvme *nv, const NvmeCmd *cmd, uint64_t off, uint32_t bytes) {
+    /* Snapshot and validate every span before the disk call. A short file read
+       can still have written part of the target, so invalidate code either way. */
+    NvmeRead read;
+    read.count = 0;
+    read.last_ram = NULL;
+    if (visit_prps(nv, cmd->prp1, cmd->prp2, bytes, map_read_span, &read) == 0) {
+        int result = hv_disk_readv(nv->disk, off, read.iov, read.count);
+        for (int i = 0; i < read.count; i++)
+            hv_dma_written(nv->m, read.addresses[i], read.iov[i].iov_len);
+        return result;
+    }
+    uint8_t *buf = ensure_io_buf(nv, bytes);
+    if (!buf || hv_disk_read(nv->disk, off, buf, bytes) != 0) return -1;
+    return nvme_dma_prp(nv, cmd->prp1, cmd->prp2, buf, bytes, 1);
+}
+
 /* Guest-to-disk writes can use one RAM span directly when all bytes fit in
  * PRP1 or the next page is a contiguous PRP2. PRP lists keep the bounce path. */
 static uint8_t *contiguous_write_buffer(HvNvme *nv, const NvmeCmd *cmd, uint32_t bytes) {
@@ -424,29 +488,22 @@ static void process_io_cmd(HvNvme *nv, HvNvmeSq *sq, uint16_t sqid, const NvmeCm
             break;
         }
 
-        int writing = cmd->opc == 0x01;
-        uint8_t *buf = writing ? contiguous_write_buffer(nv, cmd, bytes) : NULL;
+        if (cmd->opc == 0x02) {
+            if (read_into_guest(nv, cmd, off, bytes) != 0) status = 0x0004;
+            else nv->rd_bytes += bytes;
+            break;
+        }
+
+        uint8_t *buf = contiguous_write_buffer(nv, cmd, bytes);
         if (!buf) {
             buf = ensure_io_buf(nv, bytes);
-            if (!buf || (writing && nvme_dma_prp(nv, cmd->prp1, cmd->prp2, buf, bytes, 0) != 0)) {
+            if (!buf || nvme_dma_prp(nv, cmd->prp1, cmd->prp2, buf, bytes, 0) != 0) {
                 status = 0x0004;
                 break;
             }
         }
-        if (!writing) {
-            if (hv_disk_read(nv->disk, off, buf, bytes) != 0 ||
-                nvme_dma_prp(nv, cmd->prp1, cmd->prp2, buf, bytes, 1) != 0) {
-                status = 0x0004;
-            } else {
-                nv->rd_bytes += bytes;
-            }
-        } else {
-            if (hv_disk_write(nv->disk, off, buf, bytes) != 0) {
-                status = 0x0004;
-            } else {
-                nv->wr_bytes += bytes;
-            }
-        }
+        if (hv_disk_write(nv->disk, off, buf, bytes) != 0) status = 0x0004;
+        else nv->wr_bytes += bytes;
         break;
     }
     case 0x09: /* Dataset Management (TRIM / Deallocate) */

@@ -1,7 +1,7 @@
-#include <fcntl.h>
 #include "../core/machine.h"
 #include "disk.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -31,11 +31,41 @@ int hv_disk_read(HvDisk *d, uint64_t off, void *buf, uint64_t len) {
     uint8_t *p = buf;
     while (len) {
         ssize_t n = pread(d->fd, p, len, (off_t)(d->offset + off));
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return -1;
         p += n;
         off += (uint64_t)n;
         len -= (uint64_t)n;
     }
+    return 0;
+}
+
+int hv_disk_readv(HvDisk *d, uint64_t off, struct iovec *spans, int count) {
+    if (off > d->size || count < 1) return -1;
+    uint64_t left = d->size - off;
+    for (int i = 0; i < count; i++) {
+        if (!spans[i].iov_len || spans[i].iov_len > left) return -1;
+        left -= spans[i].iov_len;
+    }
+    size_t skip = 0;
+    while (count > 1) {
+        struct iovec first = spans[0];
+        spans[0].iov_base = (uint8_t *)first.iov_base + skip;
+        spans[0].iov_len = first.iov_len - skip;
+        ssize_t n = preadv(d->fd, spans, count, (off_t)(d->offset + off));
+        spans[0] = first;
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return -1;
+        off += (uint64_t)n;
+        skip += (size_t)n;
+        while (count && skip >= spans[0].iov_len) {
+            skip -= spans[0].iov_len;
+            spans++;
+            count--;
+        }
+    }
+    if (count)
+        return hv_disk_read(d, off, (uint8_t *)spans[0].iov_base + skip, spans[0].iov_len - skip);
     return 0;
 }
 

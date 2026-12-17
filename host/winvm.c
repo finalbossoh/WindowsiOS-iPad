@@ -261,8 +261,8 @@ int hv_winvm_create(const HvWinVmConfig *c, char *err, size_t errlen) {
         d0_ptr = &disk0;
     }
     if (c->disk1 && *c->disk1) {
-        if (hv_disk_open(&disk1, c->disk1, 0, 1) != 0) {
-            error = "Cannot open secondary/installer disk image.";
+        if (hv_disk_open(&disk1, c->disk1, 0, !c->disk1_writable) != 0) {
+            error = "Cannot open secondary NVMe disk image.";
             goto failed;
         }
         d1_ptr = &disk1;
@@ -410,6 +410,7 @@ static void join_secondaries(void) {
 void hv_winvm_flush_disks(void) {
     os_unfair_lock_lock(&disk_lock);
     if (disk0.fd >= 0) hv_disk_sync(&disk0);
+    if (disk1.fd >= 0 && !disk1.readonly) hv_disk_sync(&disk1);
     os_unfair_lock_unlock(&disk_lock);
 }
 

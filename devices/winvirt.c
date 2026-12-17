@@ -209,7 +209,7 @@ int hv_winvirt_create(HvWinVirt *b, HvMachine *m, HvCpu *cpu, int ncpus, uint64_
     if (disk0) b->nvme0 = hv_nvme_create(m, b->pcie, disk0, "WIN11IOS01");
     b->usb = hv_xhci_create(m, b->pcie);
     b->hda = hv_hda_create(m, b->pcie);
-    if (disk1) b->nvme1 = hv_nvme_create(m, b->pcie, disk1, "WIN11INST");
+    if (disk1) b->nvme1 = hv_nvme_create(m, b->pcie, disk1, disk1->readonly ? "WIN11INST" : "WIN11GAMES");
     (void)enable_sound;
 
     m->tick = tick;

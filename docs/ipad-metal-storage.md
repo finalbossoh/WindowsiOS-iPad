@@ -34,6 +34,12 @@ Windows 첫 부팅의 **Getting devices ready**에서 멈추면 다음 부팅 �
 
 Direct3D 11은 실험적입니다. VirtIO 큐, 펜스, 스캔아웃 전환에는 호스트 테스트가 있습니다. 실제 iPad에서 드라이버 초기화와 GPU 셰이더 결과를 확인하는 단계가 남아 있습니다.
 
+`boot_status.txt`에서 `gpu_guest_driver_ready: true`와 증가하는 `gpu_control_requests`를 확인합니다. 앱에 VirtIO GPU가 준비됐다는 상태만 표시되면 Windows가 드라이버를 로드했는지는 알 수 없습니다. `display_present_rate_hz`는 iPad에서 표시를 완료한 프레임의 빈도입니다. 게임 자체의 FPS와는 별도로 봅니다.
+
+`WindowsiOS-DisplaySetup.zip`이 Shared 폴더에 있으면 게스트 브라우저에서 `http://10.0.2.4/WindowsiOS-DisplaySetup.zip`으로 받아 압축을 풉니다. 관리자로 `Install-Display-Driver.cmd`를 실행하고 Windows를 재시작한 뒤 `Check-Display.cmd`를 실행합니다. 이 도구는 VirtIO 어댑터에서 셰이더 실행과 픽셀 읽기를 검사합니다. 오버워치 설치 전 하드웨어 기능 수준 11_0 이상을 확인합니다. [오버워치 시스템 요구 사항](https://store.steampowered.com/app/2357570/Overwatch/)
+
+Windows 시스템 드라이브와 별도로 게임을 저장하려면 `windows-games.hvsparse` 또는 `windows-games.img`를 `Machines/Win11`에 둡니다. 앱은 다음 부팅에 아카이브를 가상 디스크로 풀어 쓰기 가능한 보조 NVMe로 연결합니다. 게임 설치 중 늘어나는 데이터만큼 iPad의 물리 저장 공간도 필요합니다. 초기화된 Games 이미지에 도구가 포함되어 있으면 Games 드라이브의 **DisplaySetup**에서도 실행할 수 있습니다.
+
 ## 블루투스 입력과 전체화면
 
 1. iPad의 **설정 → Bluetooth**에서 키보드와 마우스를 페어링한 뒤 Windows를 시작합니다. 키보드는 Windows로 HID 키를 전달합니다. 마우스 커서를 Windows 화면 위로 옮기면 이동, 왼쪽·오른쪽·가운데 클릭, 세로 스크롤을 전달합니다. [Apple Game Controller 키보드](https://developer.apple.com/documentation/gamecontroller/gckeyboard) · [Apple Game Controller 마우스](https://developer.apple.com/documentation/gamecontroller/gcmouse)

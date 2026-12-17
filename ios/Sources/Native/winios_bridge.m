@@ -17,7 +17,10 @@
 static WinIOSBridge *s_shared_bridge = nil;
 static NSString *const kReadyToBoot = @"Ready to boot Windows";
 static NSString *const kGuestMemoryMode = @"winios.guestMemoryMode";
+static NSString *const kGuestMemoryMB = @"winios.guestMemoryMB";
 static NSString *const kDirect3DEnabled = @"winios.direct3DEnabled";
+static const NSInteger kDefaultGuestMemoryMB = 4096;
+static const NSInteger kMinimumGuestMemoryMB = 2048;
 
 static BOOL regularFileAtPath(NSString *path, unsigned long long minBytes) {
     NSDictionary *attributes = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil];
@@ -85,6 +88,9 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
 }
 
 @implementation WinIOSBridge
+
++ (NSInteger)minimumGuestMemoryMB { return kMinimumGuestMemoryMB; }
++ (NSInteger)maximumGuestMemoryMB { return WIN_RAM_MAX_MIB; }
 
 + (WinIOSBridge *)shared {
     static dispatch_once_t onceToken;
@@ -258,6 +264,10 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     return (uint64_t)(winios_available_memory_bytes() >> 20);
 }
 
+- (uint64_t)runningGuestMemoryMB {
+    return _vmRunning ? _configuredRamMB : 0;
+}
+
 - (BOOL)usbKeyboardReady {
     if (!_vmRunning) return NO;
     int kr = 0;
@@ -387,6 +397,17 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     [[NSUserDefaults standardUserDefaults] setInteger:mode forKey:kGuestMemoryMode];
 }
 
+- (NSInteger)guestMemoryMB {
+    NSInteger value = [[NSUserDefaults standardUserDefaults] integerForKey:kGuestMemoryMB];
+    if (value < kMinimumGuestMemoryMB || value > WIN_RAM_MAX_MIB) return kDefaultGuestMemoryMB;
+    return value;
+}
+
+- (void)setGuestMemoryMB:(NSInteger)value {
+    if (value < kMinimumGuestMemoryMB || value > WIN_RAM_MAX_MIB) return;
+    [[NSUserDefaults standardUserDefaults] setInteger:value forKey:kGuestMemoryMB];
+}
+
 - (BOOL)direct3DEnabled {
     return [[NSUserDefaults standardUserDefaults] boolForKey:kDirect3DEnabled];
 }
@@ -467,9 +488,10 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     uint64_t available = winios_available_memory_bytes();
     uint64_t preallocBytes = 0;
     void *preallocRam = NULL;
-    uint64_t ramMB = 4096;
+    uint64_t ramMB;
     int ramMode = WIN_RAM_AUTO;
     if (isPad) {
+        ramMB = (uint64_t)self.guestMemoryMB;
         if (self.guestMemoryMode == WinIOSGuestMemoryModePhysical) ramMode = WIN_RAM_PHYSICAL;
         if (self.guestMemoryMode == WinIOSGuestMemoryModeStorage) ramMode = WIN_RAM_FILE;
     } else {

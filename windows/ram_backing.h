@@ -3,6 +3,7 @@
 #define WIN_RAM_BACKING_H
 #include <stddef.h>
 #include <stdint.h>
+#define WIN_RAM_MAX_MIB (16u * 1024u)
 enum { WIN_RAM_AUTO = 0, WIN_RAM_PHYSICAL = 1, WIN_RAM_FILE = 2 };
 typedef struct {
     void *data;

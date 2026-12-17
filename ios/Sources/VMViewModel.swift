@@ -73,6 +73,10 @@ final class VMViewModel: ObservableObject {
     @Published var presentedFrames: UInt64 = 0
     @Published private(set) var firstFrameDelayed = false
     @Published var availableMemoryMB: UInt64 = 0
+    @Published private(set) var runningGuestMemoryMB: UInt64 = 0
+    @Published var guestMemoryMB = WinIOSBridge.shared.guestMemoryMB {
+        didSet { WinIOSBridge.shared.guestMemoryMB = guestMemoryMB }
+    }
     @Published var guestMemoryMode = WinIOSBridge.shared.guestMemoryMode {
         didSet { WinIOSBridge.shared.guestMemoryMode = guestMemoryMode }
     }
@@ -264,6 +268,7 @@ final class VMViewModel: ObservableObject {
         fbHeight = UInt32(frame.height)
         presentedFrames = b.presentedFrames
         availableMemoryMB = b.availableMemoryMB
+        runningGuestMemoryMB = b.runningGuestMemoryMB
         usbKeyboardReady = b.usbKeyboardReady
         usbTabletReady = b.usbTabletReady
         usbEventsDelivered = b.usbEventsDelivered

@@ -86,6 +86,14 @@ int main(void) {
            0);
     assert(ram.data && !ram.file_backed && ram.fd == -1);
     win_ram_close(&ram);
+    const uint64_t custom_size = 6ull << 30;
+    assert(win_ram_open(&ram, custom_size, 8ull << 30, WIN_RAM_PHYSICAL, directory, error,
+                        sizeof error) == 0);
+    assert(ram.size == custom_size && !ram.file_backed);
+    win_ram_close(&ram);
+    assert(win_ram_open(&ram, custom_size, custom_size, WIN_RAM_PHYSICAL, directory, error,
+                        sizeof error) == -1);
+    assert(strstr(error, "Lower the guest RAM size"));
     assert(win_ram_open(&ram, bytes, 512ull << 20, WIN_RAM_AUTO, directory, error, sizeof error) == -1);
     assert(strstr(error, "Not enough host memory"));
     const uint64_t small = 128ull << 20;

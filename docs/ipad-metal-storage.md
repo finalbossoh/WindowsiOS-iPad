@@ -44,11 +44,13 @@ VirtIO GPU에 처리할 명령, 펜스 또는 리셋이 없으면 Metal 렌더�
 
 ## 게스트 RAM 선택
 
+iPad 부팅 화면의 **Guest RAM**에서 2~16GiB를 256MiB 단위로 선택할 수 있습니다. 기본값은 4GiB이며, 선택한 용량은 저장되어 다음 부팅부터 적용됩니다. Windows 11 설치에는 4GiB 이상을 사용합니다.
+
 | 모드 | 동작 |
 | --- | --- |
-| **Automatic** | VM 시작 시 앱의 가용 메모리를 확인합니다. 게스트 4GiB와 앱 여유 768MiB가 들어가면 익명 메모리를 쓰고, 여유가 부족하면 파일을 매핑합니다. |
+| **Automatic** | VM 시작 시 앱의 가용 메모리를 확인합니다. 선택한 게스트 RAM과 앱 여유 768MiB가 들어가면 익명 메모리를 쓰고, 여유가 부족하면 파일을 매핑합니다. |
 | **RAM** | 물리 메모리 경로를 사용합니다. 앱 메모리가 부족하면 부팅 전에 오류를 표시합니다. |
-| **Storage** | 앱 전용 임시 파일을 사용합니다. 게스트 RAM과 별도 여유 공간 1GiB를 합쳐 최소 5GiB가 필요합니다. |
+| **Storage** | 앱 전용 임시 파일을 사용합니다. 선택한 게스트 RAM보다 1GiB 이상의 여유 공간이 더 필요합니다. |
 
 설정은 다음 VM 부팅에 적용됩니다. 파일 모드는 APFS에 공간을 예약한 뒤 게스트의 주소 공간에 매핑하고, 파일 이름을 제거합니다. 백그라운드에서 제한된 범위씩 비동기 쓰기 반영을 요청하며, VM을 종료하면 매핑과 할당된 공간이 해제됩니다. iPadOS가 페이지 회수와 앱 메모리 한도를 관리하며, 저장소 접근 지연과 메모리 압박은 기기에서 측정해야 합니다. [Apple 앱 가용 메모리 API](https://developer.apple.com/documentation/os/os_proc_available_memory) · [iPadOS Virtual Memory Swap](https://www.apple.com/newsroom/2022/10/ipados-16-is-available-today/)
 
@@ -56,7 +58,7 @@ VirtIO GPU에 처리할 명령, 펜스 또는 리셋이 없으면 Metal 렌더�
 
 ## 테스트 및 출처
 
-`make test-ipad`는 모의 GPU 백엔드로 VirtIO 명령, 스캔아웃, 펜스와 커서 갱신을 확인하고, 디스크 RAM 매핑의 실패 복구를 확인합니다. macOS와 Linux에서 실행할 수 있습니다. GitHub Actions의 **Build WindowsiOS for iPad**는 `main`에 푸시할 때마다 `macos-15-intel`에서 테스트와 iPad용 arm64 Xcode Release 빌드를 실행합니다. 수동 실행 시에는 `macos-26`도 선택할 수 있습니다.
+`make test-ipad`는 VirtIO GPU 명령, RAM의 용량과 매핑 실패 복구, NVMe 연속 쓰기와 일괄 0 쓰기를 확인합니다. macOS와 Linux에서 실행할 수 있습니다. GitHub Actions의 **Build WindowsiOS for iPad**는 `main`에 푸시할 때마다 `macos-15-intel`에서 테스트와 iPad용 arm64 Xcode Release 빌드를 실행합니다. 수동 실행 시에는 `macos-26`도 선택할 수 있습니다.
 
 폴더블 기기의 힌지 감지 기능을 포함해 빌드하려면 Xcode 27.1 이상이 필요합니다. [Apple UIHingeInteraction](https://developer.apple.com/documentation/uikit/uihingeinteraction)
 

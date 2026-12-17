@@ -16,6 +16,8 @@ typedef NS_ENUM(NSInteger, WinIOSGuestMemoryMode) {
 @interface WinIOSBridge : NSObject
 
 @property (class, nonatomic, readonly) WinIOSBridge *shared;
+@property (class, nonatomic, readonly) NSInteger minimumGuestMemoryMB;
+@property (class, nonatomic, readonly) NSInteger maximumGuestMemoryMB;
 
 @property (nonatomic, readonly) BOOL isJITLive;
 @property (nonatomic, readonly) BOOL isDebuggerAttached;
@@ -30,11 +32,13 @@ typedef NS_ENUM(NSInteger, WinIOSGuestMemoryMode) {
 @property (nonatomic, readonly) CGSize framebufferSize;
 @property (nonatomic, readonly) uint64_t presentedFrames;
 @property (nonatomic, readonly) uint64_t availableMemoryMB;
+@property (nonatomic, readonly) uint64_t runningGuestMemoryMB;
 @property (nonatomic, readonly) BOOL usbKeyboardReady;
 @property (nonatomic, readonly) BOOL usbTabletReady;
 @property (nonatomic, readonly) uint64_t usbEventsDelivered;
 @property (nonatomic, assign) BOOL useSafariForGuestLinks;
 @property (nonatomic, assign) WinIOSGuestMemoryMode guestMemoryMode;
+@property (nonatomic, assign) NSInteger guestMemoryMB;
 @property (nonatomic, assign) BOOL direct3DEnabled;
 @property (nonatomic, readonly) BOOL direct3DRuntimeInstalled;
 @property (nonatomic, copy, nullable) WinIOSStateCallback onStateChanged;

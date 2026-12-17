@@ -367,7 +367,7 @@ struct SessionView: View {
                     Circle()
                         .fill(vm.isJITLive ? Color.white.opacity(0.75) : Color.orange)
                         .frame(width: 4.5, height: 4.5)
-                    Text("WIN11 ARM64 · 4.5 GB")
+                    Text("WIN11 ARM64 · \(vm.runningGuestMemoryMB) MiB")
                         .font(.system(size: 9.5, weight: .medium, design: .monospaced))
                         .foregroundStyle(Color.white.opacity(0.45))
                 }
@@ -654,15 +654,7 @@ struct SessionView: View {
 
             if !vm.isUnpacking && !vm.isStarting {
                 if UIDevice.current.userInterfaceIdiom == .pad {
-                    Text("Guest memory · 4 GiB")
-                        .font(.footnote)
-                    Picker("Guest memory", selection: $vm.guestMemoryMode) {
-                        Text("Automatic").tag(WinIOSGuestMemoryMode.automatic)
-                        Text("RAM").tag(WinIOSGuestMemoryMode.physical)
-                        Text("Storage").tag(WinIOSGuestMemoryMode.storage)
-                    }
-                    .pickerStyle(.segmented)
-                    .accessibilityLabel("4 GiB guest memory backing")
+                    guestMemoryControls
                 }
                 if vm.direct3DRuntimeInstalled {
                     Toggle("Direct3D 11 (experimental)", isOn: $vm.direct3DEnabled)
@@ -728,5 +720,33 @@ struct SessionView: View {
                 )
         )
         .shadow(color: .black.opacity(0.70), radius: 24, x: 0, y: 10)
+    }
+
+    private var guestMemoryControls: some View {
+        let guestGiB = Double(vm.guestMemoryMB) / 1024
+        let size = guestGiB.formatted(.number.precision(.fractionLength(0...2)))
+        let minimum = Double(WinIOSBridge.minimumGuestMemoryMB)
+        let maximum = Double(WinIOSBridge.maximumGuestMemoryMB)
+        return VStack(spacing: 8) {
+            Text("Guest RAM · \(size) GiB")
+                .font(.footnote.monospacedDigit())
+            Slider(
+                value: Binding(
+                    get: { Double(vm.guestMemoryMB) },
+                    set: { vm.guestMemoryMB = Int($0) }
+                ),
+                in: minimum...maximum,
+                step: 256
+            ) {
+                Text("Guest RAM size")
+            }
+            .accessibilityValue(Text("\(size) GiB"))
+            Picker("Guest RAM backing", selection: $vm.guestMemoryMode) {
+                Text("Automatic").tag(WinIOSGuestMemoryMode.automatic)
+                Text("RAM").tag(WinIOSGuestMemoryMode.physical)
+                Text("Storage").tag(WinIOSGuestMemoryMode.storage)
+            }
+            .pickerStyle(.segmented)
+        }
     }
 }

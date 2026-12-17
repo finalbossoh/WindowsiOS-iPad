@@ -9,7 +9,7 @@
 #include <sys/statvfs.h>
 #include <unistd.h>
 #define HEADROOM (UINT64_C(768) * 1048576)
-#define MAX_RAM (UINT64_C(16) << 30)
+#define MAX_RAM ((uint64_t)WIN_RAM_MAX_MIB << 20)
 static int failure(char *e, size_t n, const char *why) {
     if (e && n)
         snprintf(e, n, "%s", why);
@@ -96,7 +96,7 @@ int win_ram_open(WinRam *r, uint64_t bytes, uint64_t available, int mode, const 
     int file = mode == WIN_RAM_FILE ||
                (mode == WIN_RAM_AUTO && (available < HEADROOM || bytes > available - HEADROOM));
     if (!file && (available < HEADROOM || bytes > available - HEADROOM))
-        return failure(err, cap, "Not enough physical memory. Choose Auto or Disk-backed RAM.");
+        return failure(err, cap, "Not enough physical memory. Lower the guest RAM size or choose Automatic.");
     /* File mapping still needs anonymous JIT metadata, CPU state and UI memory. */
     if (file && available < HEADROOM)
         return failure(err, cap, "Not enough host memory even with disk backing.");
@@ -117,8 +117,12 @@ int win_ram_open(WinRam *r, uint64_t bytes, uint64_t available, int mode, const 
     uint64_t blocks = fs.f_bavail, unit = fs.f_frsize;
     uint64_t freebytes = unit && blocks > UINT64_MAX / unit ? UINT64_MAX : blocks * unit;
     /* Keep a GiB for the app/OS after reserving the entire RAM file. */
-    if (freebytes < bytes + (1ull << 30))
-        return failure(err, cap, "Insufficient free storage for disk-backed RAM and 1 GiB reserve.");
+    if (freebytes < bytes + (1ull << 30)) {
+        if (err && cap)
+            snprintf(err, cap, "Disk-backed RAM needs %llu MiB of free storage, including the 1 GiB reserve.",
+                     (unsigned long long)((bytes >> 20) + 1024));
+        return -1;
+    }
     char path[4096];
     int written = snprintf(path, sizeof path, "%s/windowsios-ram-XXXXXX", dir);
     if (written < 0 || (size_t)written >= sizeof path)

@@ -373,6 +373,19 @@ static uint8_t *ensure_io_buf(HvNvme *nv, uint32_t bytes) {
     return nb;
 }
 
+/* Guest-to-disk writes can use one RAM span directly when all bytes fit in
+ * PRP1 or the next page is a contiguous PRP2. PRP lists keep the bounce path. */
+static uint8_t *contiguous_write_buffer(HvNvme *nv, const NvmeCmd *cmd, uint32_t bytes) {
+    uint64_t pa = cmd->prp1;
+    uint32_t ps = page_size_of(nv);
+    uint32_t first = ps - (uint32_t)(pa & (ps - 1));
+    HvRam *ram = hv_ram_lookup(nv->m, pa);
+    if (!ram || bytes > ram->size - (pa - ram->pa)) return NULL;
+    if (bytes > first && (bytes - first > ps || (cmd->prp2 & ~((uint64_t)ps - 1)) != pa + first))
+        return NULL;
+    return ram->host + (pa - ram->pa);
+}
+
 static void process_io_cmd(HvNvme *nv, HvNvmeSq *sq, uint16_t sqid, const NvmeCmd *cmd) {
     uint16_t status = 0;
 
@@ -386,21 +399,41 @@ static void process_io_cmd(HvNvme *nv, HvNvmeSq *sq, uint16_t sqid, const NvmeCm
         if (hv_disk_flush(nv->disk) != 0) status = 0x0004;
         break;
     case 0x01:   /* Write */
-    case 0x02: { /* Read */
+    case 0x02:   /* Read */
+    case 0x08: { /* Write Zeroes */
         uint64_t slba = ((uint64_t)cmd->cdw11 << 32) | cmd->cdw10;
         uint32_t nlb = (cmd->cdw12 & 0xffff) + 1u;
-        uint64_t off = slba * 512ull;
         uint32_t bytes = nlb * 512u;
-        if (bytes > NVME_MAX_XFER || off + bytes > nv->disk->size) {
+        if (slba >= nv->disk->size / 512u || bytes > nv->disk->size - slba * 512u ||
+            (cmd->opc != 0x08 && bytes > NVME_MAX_XFER)) {
             status = 0x0080; /* LBA Out of Range */
             break;
         }
-        uint8_t *buf = ensure_io_buf(nv, bytes);
-        if (!buf) {
-            status = 0x0004;
+        uint64_t off = slba * 512u;
+        if (cmd->opc == 0x08) {
+            static const uint8_t zero[64u << 10];
+            while (bytes > 0) {
+                uint32_t chunk = bytes < sizeof(zero) ? bytes : (uint32_t)sizeof(zero);
+                if (hv_disk_write(nv->disk, off, zero, chunk) != 0) {
+                    status = 0x0004;
+                    break;
+                }
+                off += chunk;
+                bytes -= chunk;
+            }
             break;
         }
-        if (cmd->opc == 0x02) {
+
+        int writing = cmd->opc == 0x01;
+        uint8_t *buf = writing ? contiguous_write_buffer(nv, cmd, bytes) : NULL;
+        if (!buf) {
+            buf = ensure_io_buf(nv, bytes);
+            if (!buf || (writing && nvme_dma_prp(nv, cmd->prp1, cmd->prp2, buf, bytes, 0) != 0)) {
+                status = 0x0004;
+                break;
+            }
+        }
+        if (!writing) {
             if (hv_disk_read(nv->disk, off, buf, bytes) != 0 ||
                 nvme_dma_prp(nv, cmd->prp1, cmd->prp2, buf, bytes, 1) != 0) {
                 status = 0x0004;
@@ -408,33 +441,11 @@ static void process_io_cmd(HvNvme *nv, HvNvmeSq *sq, uint16_t sqid, const NvmeCm
                 nv->rd_bytes += bytes;
             }
         } else {
-            if (nvme_dma_prp(nv, cmd->prp1, cmd->prp2, buf, bytes, 0) != 0 ||
-                hv_disk_write(nv->disk, off, buf, bytes) != 0) {
+            if (hv_disk_write(nv->disk, off, buf, bytes) != 0) {
                 status = 0x0004;
             } else {
                 nv->wr_bytes += bytes;
             }
-        }
-        break;
-    }
-    case 0x08: { /* Write Zeroes */
-        uint64_t slba = ((uint64_t)cmd->cdw11 << 32) | cmd->cdw10;
-        uint32_t nlb = (cmd->cdw12 & 0xffff) + 1u;
-        uint64_t off = slba * 512ull;
-        uint32_t bytes = nlb * 512u;
-        if (off + bytes > nv->disk->size) {
-            status = 0x0080;
-            break;
-        }
-        uint8_t zero[4096] = {0};
-        while (bytes > 0) {
-            uint32_t chunk = bytes < sizeof(zero) ? bytes : (uint32_t)sizeof(zero);
-            if (hv_disk_write(nv->disk, off, zero, chunk) != 0) {
-                status = 0x0004;
-                break;
-            }
-            off += chunk;
-            bytes -= chunk;
         }
         break;
     }

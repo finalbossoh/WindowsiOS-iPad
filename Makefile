@@ -78,9 +78,15 @@ $(B)/test_windows_gpu: $(GPU_TEST_SRC) devices/*.h core/*.h windows/*.h | $(B)
 $(B)/test_windows_ram_mapping: tests/test_windows_ram_mapping.c windows/ram_backing.c windows/ram_backing.h | $(B)
 	$(CC) $(CFLAGS) -std=gnu11 tests/test_windows_ram_mapping.c -o $@
 
-test-ipad: $(B)/test_windows_gpu $(B)/test_windows_ram_mapping
+NVME_TEST_SRC = tests/test_windows_nvme.c devices/nvme.c devices/pcie.c
+
+$(B)/test_windows_nvme: $(NVME_TEST_SRC) devices/*.h core/*.h host/disk.h | $(B)
+	$(CC) $(CFLAGS) -std=gnu11 -pthread $(NVME_TEST_SRC) -o $@
+
+test-ipad: $(B)/test_windows_gpu $(B)/test_windows_ram_mapping $(B)/test_windows_nvme
 	$(B)/test_windows_gpu
 	$(B)/test_windows_ram_mapping
+	$(B)/test_windows_nvme
 
 $(B):
 	mkdir -p $(B)

@@ -174,6 +174,11 @@ static void test_large_tlb_flush(void) {
             assert(!hv_mmu_access(&cpu, ram->pa + (uint64_t)i * 4096, HV_ACC_READ, 0, &pa));
         }
         assert(cpu.nuser_fills > HV_USER_FILLS);
+        /* A range may begin inside a cached page, even after the fill list overflows. */
+        hv_tlb_flush_user_range(&cpu, UINT64_C(0xab00000000001001), 4096);
+        assert(hv_tlb_ent(&cpu, 1, 0)->read_tag == HV_TLB_INVALID);
+        assert(hv_tlb_ent(&cpu, 2, 0)->read_tag == HV_TLB_INVALID);
+        assert(hv_tlb_ent(&cpu, 3, 0)->read_tag != HV_TLB_INVALID);
         /* This slot was refilled with a kernel mapping after the user fill. */
         HvTlbEntry *kernel = hv_tlb_ent(&cpu, 1, 0);
         kernel->read_tag = UINT64_C(0xffff800000001000) - HV_TLB_ADJ;
@@ -192,18 +197,34 @@ static void test_large_tlb_flush(void) {
 
         /* Read-only 1 GiB block at the kernel's high VA, with 4 KiB pages. */
         uint64_t saved_tcr = cpu.tcr_el1, saved_ttbr1 = cpu.ttbr1_el1;
+        const uint64_t kernel_base = UINT64_C(0xffff800000000000);
         uint64_t next_table = 8192 | 3, block = 1 | (1u << 10) | (2u << 6);
         memcpy(memory + 256 * 8, &next_table, 8);
         memcpy(memory + 4096, &block, 8);
         cpu.ttbr1_el1 = ram->pa;
         cpu.tcr_el1 = 16ull << 16;
         cpu.sctlr_el1 = 1;
+        if (getenv("HV_BENCH_CPU")) {
+            const unsigned rounds = 3000;
+            uint64_t pa;
+            for (unsigned i = 0; i < 128; i++)
+                assert(!hv_mmu_access(&cpu, kernel_base + (uint64_t)i * 4096, HV_ACC_READ, 1, &pa));
+            clock_t start = clock();
+            for (unsigned i = 0; i < rounds; i++)
+                hv_tlb_flush_kernel_range(&cpu, kernel_base + (24u << 20), 32u << 20);
+            printf("%u 32 MiB kernel TLB invalidations with 128 unrelated entries, layout %u: %.3f ms\n",
+                   rounds, layout, 1000.0 * (clock() - start) / CLOCKS_PER_SEC);
+        }
         for (unsigned i = 0; i < pages; i++) {
             uint64_t pa;
-            assert(!hv_mmu_access(&cpu, UINT64_C(0xffff800000001000) + (uint64_t)i * 4096,
+            assert(!hv_mmu_access(&cpu, kernel_base + 4096 + (uint64_t)i * 4096,
                                   HV_ACC_READ, 1, &pa));
         }
         assert(cpu.nkernel_fills > HV_KERNEL_FILLS);
+        HvTlbEntry *first = hv_tlb_ent(&cpu, 2, 1);
+        HvTlbEntry *last = hv_tlb_ent(&cpu, pages, 1);
+        hv_tlb_flush_kernel_range(&cpu, kernel_base + (pages - 128ull) * 4096, 32u << 20);
+        assert(first->read_tag != HV_TLB_INVALID && last->read_tag == HV_TLB_INVALID);
         HvTlbEntry *user = hv_tlb_ent(&cpu, 1, 1);
         user->read_tag = 4096 - HV_TLB_ADJ;
         hv_tlb_flush_kernel(&cpu);

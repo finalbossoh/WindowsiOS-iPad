@@ -415,25 +415,42 @@ void hv_tlb_flush_user(HvCpu *cpu) {
     flush_filled(cpu, cpu->user_fill_bits, 0);
 }
 
-/* A TLBI for a big user range: only the user entries filled since the last
-   flush that fall in it (all of them if there were too many to list). */
-void hv_tlb_flush_user_range(HvCpu *cpu, uint64_t va, uint64_t len) {
-    uint32_t n = cpu->nuser_fills;
-    if (n > HV_USER_FILLS) {
-        hv_tlb_flush_user(cpu);
+static void drop_entry_in_range(HvTlbEntry *e, int kernel, uint64_t lo, uint64_t len) {
+    if (e->read_tag == HV_TLB_INVALID && e->exec_tag == HV_TLB_INVALID && e->write_tag == HV_TLB_INVALID) return;
+    uint64_t tag = e->read_tag != HV_TLB_INVALID ? e->read_tag + HV_TLB_ADJ :
+                   e->exec_tag != HV_TLB_INVALID ? hv_exec_key(e->exec_tag, e->addend) :
+                   e->write_tag + HV_TLB_ADJ;
+    if ((int)((tag >> 55) & 1) != kernel) return; /* the slot may have been reused */
+    uint64_t page = tag & 0x00ffffffffffffffull;
+    /* Compare the untagged start and include pages overlapping the first byte. */
+    if (page >= lo ? page - lo < len : lo - page <= PAGE_MASK)
+        memset(e, 0x80, sizeof *e);
+}
+
+static void flush_filled_range(HvCpu *cpu, int kernel, uint64_t va, uint64_t len) {
+    if (!len) return;
+    uint32_t n = kernel ? cpu->nkernel_fills : cpu->nuser_fills;
+    uint32_t limit = kernel ? HV_KERNEL_FILLS : HV_USER_FILLS;
+    uint64_t lo = va & 0x00ffffffffffffffull;
+    if (n <= limit) {
+        const uint16_t *slots = kernel ? cpu->kernel_fills : cpu->user_fills;
+        for (uint32_t i = 0; i < n; i++) drop_entry_in_range(&cpu->tlb[slots[i]], kernel, lo, len);
         return;
     }
-    if (cpu->m) if (cpu->m->stats_interval) cpu->m->stats.tlb_range_flushes++;
-    uint64_t lo = va & 0x00ffffffffffffffull;
-    for (uint32_t k = 0; k < n; k++) {
-        HvTlbEntry *e = &cpu->tlb[0] + cpu->user_fills[k];
-        if (e->read_tag == HV_TLB_INVALID && e->exec_tag == HV_TLB_INVALID && e->write_tag == HV_TLB_INVALID) continue;
-        uint64_t tag = e->read_tag != HV_TLB_INVALID ? e->read_tag + HV_TLB_ADJ : e->exec_tag != HV_TLB_INVALID ? hv_exec_key(e->exec_tag, e->addend) : e->write_tag + HV_TLB_ADJ;
-        if ((tag >> 55) & 1) continue; /* the slot holds a kernel page by now */
-        /* Any overlap (a 4 KB-granule range may start inside the page); tagged addresses: by the low 56 bits. */
-        uint64_t pg = tag & 0x00ffffffffffffffull;
-        if (pg < lo + len && pg + PAGE_MASK + 1 > lo) memset(e, 0x80, sizeof *e);
+    const uint64_t *bits = kernel ? cpu->kernel_fill_bits : cpu->user_fill_bits;
+    for (uint32_t word = 0; word < HV_TLB_FILL_WORDS; word++) {
+        uint64_t pending = bits[word];
+        while (pending) {
+            uint32_t bit = (uint32_t)__builtin_ctzll(pending);
+            pending &= pending - 1;
+            drop_entry_in_range(&cpu->tlb[word * 64 + bit], kernel, lo, len);
+        }
     }
+}
+
+void hv_tlb_flush_user_range(HvCpu *cpu, uint64_t va, uint64_t len) {
+    if (cpu->m && cpu->m->stats_interval) cpu->m->stats.tlb_range_flushes++;
+    flush_filled_range(cpu, 0, va, len);
 }
 
 /* A big range of kernel VAs. A full flush here also dropped every process's entries and both halves of the branch
@@ -447,16 +464,7 @@ void hv_tlb_flush_kernel_range(HvCpu *cpu, uint64_t va, uint64_t len) {
         for (uint64_t p = first; p < va + len; p += 1ull << HV_TLB_PAGE_BITS) hv_tlb_flush_va_asid(cpu, p, -1);
         return;
     }
-    uint64_t lo = first & 0x00ffffffffffffffull, hi = (va + len) & 0x00ffffffffffffffull; /* tagged addresses: by the low 56 bits */
-    for (int t = 0; t < 3; t++)
-        for (uint32_t i = 0; i < HV_TLB_SIZE; i++) {
-            HvTlbEntry *e = hv_tlb_ent(cpu, i, t);
-            if (e->read_tag == HV_TLB_INVALID && e->exec_tag == HV_TLB_INVALID && e->write_tag == HV_TLB_INVALID) continue;
-            uint64_t tag = e->read_tag != HV_TLB_INVALID ? e->read_tag + HV_TLB_ADJ : e->exec_tag != HV_TLB_INVALID ? hv_exec_key(e->exec_tag, e->addend) : e->write_tag + HV_TLB_ADJ;
-            if (!((tag >> 55) & 1)) continue; /* a process's page */
-            uint64_t pg = tag & 0x00ffffffffffffffull;
-            if (pg < hi && pg + PAGE_MASK + 1 > lo) memset(e, 0x80, sizeof *e);
-        }
+    flush_filled_range(cpu, 1, va, len);
     hv_ijc_reset(cpu, 1);
 }
 

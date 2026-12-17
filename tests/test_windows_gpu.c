@@ -301,6 +301,66 @@ static void make_blob(HvVirtioGpu *g, unsigned id) {
     w64(request + 48, 65536);
     ok(g, 56);
 }
+static void test_resource_index(HvVirtioGpu *g, Window *high) {
+    const unsigned first_id = 0x10000, stride = 1025, count = 1021;
+    clock_t start = clock();
+    begin(0x101, 0);
+    w32(request + 28, 1);
+    w32(request + 32, 1);
+    w32(request + 36, 1);
+    for (unsigned i = 0; i < count; i++) {
+        w32(request + 24, first_id + i * stride);
+        ok(g, 40);
+    }
+    clock_t creation = clock() - start;
+
+    const unsigned blobs[] = {21, 22, 23};
+    const uint64_t offsets[] = {3 * 65536, 0, 65536};
+    for (unsigned i = 0; i < 3; i++) {
+        make_blob(g, blobs[i]);
+        begin(0x208, 0);
+        w32(request + 24, blobs[i]);
+        w64(request + 32, offsets[i]);
+        send(g, 0, 40, 4096);
+        assert(r32(reply()) == 0x1106);
+        high->write(high->cookie, offsets[i] + 4, blobs[i], 4);
+    }
+    unsigned reads = getenv("HV_BENCH_GPU") ? 300000 : 90;
+    start = clock();
+    for (unsigned i = 0; i < reads; i++) {
+        unsigned j = i % 3;
+        assert(high->read(high->cookie, offsets[j] + 4, 4) == blobs[j]);
+    }
+    clock_t elapsed = clock() - start;
+    assert(!high->read(high->cookie, 2 * 65536, 4));
+    assert(!high->read(high->cookie, 65536 - 2, 4)); /* crosses two mappings */
+
+    begin(0x101, 0);
+    w32(request + 24, first_id + count * stride);
+    w32(request + 28, 1);
+    w32(request + 32, 1);
+    w32(request + 36, 1);
+    send(g, 0, 40, 4096);
+    assert(r32(reply()) == 0x1201);
+    w32(request + 24, first_id);
+    send(g, 0, 40, 4096);
+    assert(r32(reply()) == 0x1205);
+
+    begin(0x102, 0);
+    for (unsigned i = 0; i < 3; i++) {
+        w32(request + 24, blobs[i]);
+        ok(g, 32);
+        assert(!high->read(high->cookie, offsets[i] + 4, 4));
+    }
+    for (unsigned i = 0; i < count; i++) {
+        w32(request + 24, first_id + i * stride);
+        ok(g, 32);
+    }
+    if (getenv("HV_BENCH_GPU"))
+        printf("%u GPU resources created: %.3f ms, %u alternating BAR reads: %.3f ms\n",
+               count, 1000.0 * creation / CLOCKS_PER_SEC, reads, 1000.0 * elapsed / CLOCKS_PER_SEC);
+}
+
 static void *finish_thread(void *p) {
     Fake *f = p;
     f->done(f->cookie, f->ctx, f->ring, f->token);
@@ -441,6 +501,7 @@ int main(void) {
     w32(request + 28, 7);
     memcpy(request + 32, "test", 4);
     ok(g, 96);
+    test_resource_index(g, &windows[2]);
     make_blob(g, 8);
     make_blob(g, 9);
     begin(0x208, 0);
@@ -781,7 +842,7 @@ int main(void) {
     poll_device(g);
     assert(!hv_virtio_gpu_frame_info(g, &frame));
     hv_virtio_gpu_destroy(g);
-    assert(fake.destroyed == 1 && fake.unrefs == 3 && dma_writes > 0);
+    assert(fake.destroyed == 1 && fake.unrefs == 6 && dma_writes > 0);
     free(bus);
     puts("PASS: VirtIO/PCI transport, idle polling, wakeups, Neptune capset, blob aperture/bounds, "
          "asynchronous fences, padded scanout, cursor, reset and teardown");

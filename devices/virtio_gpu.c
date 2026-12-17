@@ -6,6 +6,7 @@
 #include <string.h>
 
 #define MAX_RES 1024
+#define RESOURCE_BUCKETS (MAX_RES * 2)
 #define MAX_CTX 128
 #define MAX_PENDING 512
 #define FENCE_BUCKETS (MAX_PENDING * 2)
@@ -23,12 +24,13 @@
 #define BAD_CONTEXT 0x1204u
 #define BAD_PARAMETER 0x1205u
 
-typedef struct {
+typedef struct Resource {
     uint32_t id, format, width, height, blob, flags, mem, owner;
     uint64_t size, map_offset, map_size, backing_size;
     void *pixels, *map;
     struct iovec *iov;
     uint32_t niov;
+    struct Resource *next;
 } Resource;
 typedef struct Pending {
     struct Pending *next;
@@ -46,8 +48,10 @@ struct HvVirtioGpu {
     WinGpuBackend backend;
     uint64_t (*transport_read)(HvPciDev *, int, uint64_t, unsigned);
     void (*transport_write)(HvPciDev *, int, uint64_t, uint64_t, unsigned);
-    Resource resources[MAX_RES], *last_map;
-    Resource *resource_cache[MAX_RES];
+    Resource resources[MAX_RES], *free_resources;
+    Resource *resource_buckets[RESOURCE_BUCKETS];
+    Resource *mappings[MAX_RES], *last_map;
+    unsigned mapping_count;
     uint32_t contexts[MAX_CTX];
     uint64_t allocated, next_fence;
     uint64_t control_requests;
@@ -81,18 +85,13 @@ static uint64_t u64(const void *p) {
     return v;
 }
 static void w32(void *p, uint32_t v) { memcpy(p, &v, 4); }
+static unsigned resource_bucket(uint32_t id) {
+    uint32_t hash = (id ^ (id >> 16)) * UINT32_C(0x9e3779b9);
+    return (hash ^ (hash >> 16)) & (RESOURCE_BUCKETS - 1);
+}
 static Resource *resource(HvVirtioGpu *g, uint32_t id) {
-    if (!id)
-        return NULL;
-    uint32_t slot = (id ^ (id >> 10)) & (MAX_RES - 1);
-    Resource *cached = g->resource_cache[slot];
-    if (cached && cached->id == id) return cached;
-    for (unsigned i = 0; i < MAX_RES; i++) {
-        if (g->resources[i].id == id) {
-            g->resource_cache[slot] = &g->resources[i];
-            return &g->resources[i];
-        }
-    }
+    for (Resource *r = g->resource_buckets[resource_bucket(id)]; r; r = r->next)
+        if (r->id == id) return r;
     return NULL;
 }
 static int context(HvVirtioGpu *g, uint32_t id) {
@@ -160,8 +159,23 @@ static void readback_scanout(HvVirtioGpu *g) {
     }
     publish_scanout(g, (WinFrameRect){0});
 }
+/* The mappings are sorted by offset and do not overlap. */
+static unsigned mapping_after(const HvVirtioGpu *g, uint64_t offset) {
+    unsigned lo = 0, hi = g->mapping_count;
+    while (lo < hi) {
+        unsigned mid = lo + (hi - lo) / 2;
+        if (g->mappings[mid]->map_offset > offset) hi = mid;
+        else lo = mid + 1;
+    }
+    return lo;
+}
+
 static void unmap(HvVirtioGpu *g, Resource *r) {
     if (r->map) {
+        unsigned pos = mapping_after(g, r->map_offset) - 1;
+        g->mapping_count--;
+        memmove(&g->mappings[pos], &g->mappings[pos + 1],
+                (g->mapping_count - pos) * sizeof *g->mappings);
         g->backend.unmap(g->backend.opaque, r->id);
         r->map = NULL;
         r->map_size = 0;
@@ -184,21 +198,25 @@ static void unref(HvVirtioGpu *g, Resource *r) {
     free(r->pixels);
     free(r->iov);
     g->allocated -= r->size;
-    memset(r, 0, sizeof *r);
+    Resource **link = &g->resource_buckets[resource_bucket(r->id)];
+    while (*link != r) link = &(*link)->next;
+    *link = r->next;
+    *r = (Resource){.next = g->free_resources};
+    g->free_resources = r;
 }
 static Resource *new_resource(HvVirtioGpu *g, uint32_t id, uint64_t size) {
-    if (!id || resource(g, id) || !size || size > MAX_GPU_BYTES || size > SIZE_MAX ||
+    if (!g->free_resources || !id || resource(g, id) || !size || size > MAX_GPU_BYTES || size > SIZE_MAX ||
         size > MAX_GPU_BYTES - g->allocated)
         return NULL;
-    for (unsigned i = 0; i < MAX_RES; i++)
-        if (!g->resources[i].id) {
-            Resource *r = &g->resources[i];
-            r->id = id;
-            r->size = size;
-            g->allocated += size;
-            return r;
-        }
-    return NULL;
+    Resource *r = g->free_resources;
+    g->free_resources = r->next;
+    unsigned bucket = resource_bucket(id);
+    r->next = g->resource_buckets[bucket];
+    g->resource_buckets[bucket] = r;
+    r->id = id;
+    r->size = size;
+    g->allocated += size;
+    return r;
 }
 static struct iovec *backing(HvVirtioGpu *g, const uint8_t *p, size_t bytes, uint32_t count,
                              uint64_t *total) {
@@ -766,16 +784,20 @@ static uint32_t command(HvVirtioGpu *g, const uint8_t *p, size_t n, uint8_t *out
         if (r->blob != 1 || !(r->flags & 1) || r->map || offset % 65536 ||
             offset > HV_GPU_HOSTMEM_SIZE || r->size > HV_GPU_HOSTMEM_SIZE - offset)
             return BAD_PARAMETER;
-        for (unsigned i = 0; i < MAX_RES; i++) {
-            Resource *t = &g->resources[i];
-            if (t->map && offset < t->map_offset + t->map_size && t->map_offset < offset + r->size)
-                return BAD_PARAMETER;
-        }
+        unsigned pos = mapping_after(g, offset);
+        Resource *previous = pos ? g->mappings[pos - 1] : NULL;
+        if ((previous && offset - previous->map_offset < previous->map_size) ||
+            (pos < g->mapping_count && g->mappings[pos]->map_offset - offset < r->size))
+            return BAD_PARAMETER;
         if (g->backend.map(g->backend.opaque, a, &map, &bytes, &info) || !map || bytes < r->size)
             return BAD;
         r->map = map;
         r->map_size = r->size;
         r->map_offset = offset;
+        memmove(&g->mappings[pos + 1], &g->mappings[pos],
+                (g->mapping_count - pos) * sizeof *g->mappings);
+        g->mappings[pos] = r;
+        g->mapping_count++;
         *scanout_changed = r->id == g->scanout && !g->texture;
         w32(out + 24, info);
         w32(out + 28, 0);
@@ -908,15 +930,12 @@ static Resource *mapped_at(HvVirtioGpu *g, uint64_t off, unsigned size) {
     if (r && r->map && r->map_size >= size && off >= r->map_offset &&
         off - r->map_offset <= r->map_size - size)
         return r;
-    for (unsigned i = 0; i < MAX_RES; i++) {
-        r = &g->resources[i];
-        if (r->map && r->map_size >= size && off >= r->map_offset &&
-            off - r->map_offset <= r->map_size - size) {
-            g->last_map = r;
-            return r;
-        }
-    }
-    return NULL;
+    unsigned pos = mapping_after(g, off);
+    if (!pos) return NULL;
+    r = g->mappings[pos - 1];
+    if (r->map_size < size || off - r->map_offset > r->map_size - size) return NULL;
+    g->last_map = r;
+    return r;
 }
 static uint64_t bar_read(HvPciDev *d, int bar, uint64_t off, unsigned size) {
     HvVirtioGpu *g = ((HvVirtio *)d->opaque)->dev;
@@ -980,6 +999,10 @@ HvVirtioGpu *hv_virtio_gpu_create(HvMachine *m, HvPcie *p, WinGpuBackend *backen
     HvVirtioGpu *g = calloc(1, sizeof *g);
     if (!g)
         return NULL;
+    for (unsigned i = MAX_RES; i > 0; i--) {
+        g->resources[i - 1].next = g->free_resources;
+        g->free_resources = &g->resources[i - 1];
+    }
     pthread_mutex_init(&g->fence_mu, NULL);
     g->backend = *backend;
     if (!g->backend.num_capsets) {

@@ -481,6 +481,7 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     if (m->ncpus <= (int)index) m->ncpus = (int)index + 1;
     if (index == 0) m->cpu = cpu;
     HvPerCpu *p = cpu->pc_state;
+    __atomic_store_n(&p->timer_deadline, 0, __ATOMIC_RELAXED);
     /* Ids start over, so entries tagged with the old ones must go. */
     for (int t = 0; t < HV_IJC_TABLES; t++)
         if (p->ijc_tables_used >> t & 1) memset(p->ijc + (size_t)t * (HV_IJC_TABLE_BYTES / 8), 0, HV_IJC_TABLE_BYTES);

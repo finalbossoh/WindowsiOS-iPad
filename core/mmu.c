@@ -26,6 +26,56 @@ static HvRam *ram_of(HvMachine *m, uint64_t pa) {
     return NULL;
 }
 
+static void device_tlb_drop(HvCpu *cpu, unsigned halves) {
+    HvPerCpu *p = cpu->pc_state;
+    if (!p) return;
+    if (!(__atomic_load_n(&p->device_tlb_used, __ATOMIC_ACQUIRE) & halves)) return;
+    /* A burst of invalidations before another device access needs only one
+       epoch change, especially on CPUs running the kernel's page frees. */
+    unsigned used = __atomic_fetch_and(&p->device_tlb_used, ~halves, __ATOMIC_SEQ_CST) & halves;
+    for (unsigned half = 0; half < 2; half++)
+        if (used & (1u << half))
+            __atomic_add_fetch(&p->device_epoch[half], 1, __ATOMIC_SEQ_CST);
+}
+
+static unsigned device_tlb_index(uint64_t tag) {
+    return (unsigned)((tag >> 12) ^ (tag >> 23) ^ (tag & 3)) & (HV_DEVICE_TLB_SIZE - 1);
+}
+
+static int device_tlb_lookup(HvCpu *cpu, uint64_t va, HvAccess acc, int el, uint64_t *pa) {
+    HvPerCpu *p = cpu->pc_state;
+    unsigned half = (unsigned)(va >> 55) & 1;
+    if (!p || acc == HV_ACC_EXEC ||
+        !(__atomic_load_n(&p->device_tlb_used, __ATOMIC_RELAXED) & (1u << half))) return 0;
+    uint64_t tag = (va & ~PAGE_MASK) | (unsigned)hv_tlb_table(cpu, el);
+    __typeof__(p->device_tlb[0]) *entry = &p->device_tlb[device_tlb_index(tag)];
+    uint64_t epoch = __atomic_load_n(&p->device_epoch[half], __ATOMIC_ACQUIRE);
+    if (entry->tag != tag || entry->epoch != epoch || !(entry->permissions & (1u << acc))) return 0;
+    *pa = entry->pa | (va & PAGE_MASK);
+    return epoch == __atomic_load_n(&p->device_epoch[half], __ATOMIC_ACQUIRE);
+}
+
+static void device_tlb_fill(HvCpu *cpu, uint64_t va, int el, const HvWalk *w, uint64_t epoch) {
+    HvPerCpu *p = cpu->pc_state;
+    if (!p || epoch == UINT64_MAX || w->block_size < PAGE_MASK + 1) return;
+    uint64_t pa = w->pa & ~PAGE_MASK;
+    /* Both ends must be in the same MMIO region. The access still runs
+       through its normal device handler, including BAR remaps and locking. */
+    for (int i = 0; i < cpu->m->nmmio; i++) {
+        const HvMmio *d = &cpu->m->mmio[i];
+        if (d->size < PAGE_MASK + 1 || pa - d->pa > d->size - (PAGE_MASK + 1)) continue;
+        unsigned half = (unsigned)(va >> 55) & 1;
+        uint64_t tag = (va & ~PAGE_MASK) | (unsigned)hv_tlb_table(cpu, el);
+        __typeof__(p->device_tlb[0]) *entry = &p->device_tlb[device_tlb_index(tag)];
+        __atomic_fetch_or(&p->device_tlb_used, 1u << half, __ATOMIC_RELEASE);
+        entry->tag = tag;
+        entry->pa = pa;
+        entry->epoch = epoch;
+        entry->permissions = (w->r ? 1u << HV_ACC_READ : 0) | (w->w ? 1u << HV_ACC_WRITE : 0);
+        return;
+    }
+}
+
 /* A descriptor: RAM, 8 bytes, aligned. Device memory as a page table is not supported. */
 static int read_desc(HvMachine *m, uint64_t pa, uint64_t *out) {
     HvRam *r = ram_of(m, pa);
@@ -176,6 +226,7 @@ static void tlb_invalidate_all(HvCpu *cpu) {
 }
 
 void hv_tlb_flush(HvCpu *cpu) {
+    device_tlb_drop(cpu, 3);
     if (cpu->m) cpu->m->stats.tlb_flushes++;
     if (cpu->m) cpu->m->stats.reset_why[0]++;
     hv_ijc_reset(cpu, 0); /* mappings changed: branch targets cached by VA are no longer trusted */
@@ -435,6 +486,7 @@ static void flush_filled(HvCpu *cpu, uint64_t *bits, int kernel) {
 }
 
 void hv_tlb_flush_user(HvCpu *cpu) {
+    device_tlb_drop(cpu, 1);
     if (cpu->m) cpu->m->stats.tlb_flushes++;
     uint32_t n = cpu->nuser_fills;
     cpu->nuser_fills = 0;
@@ -485,6 +537,7 @@ static void flush_filled_range(HvCpu *cpu, int kernel, uint64_t va, uint64_t len
 }
 
 void hv_tlb_flush_user_range(HvCpu *cpu, uint64_t va, uint64_t len) {
+    device_tlb_drop(cpu, 1);
     if (cpu->m && cpu->m->stats_interval) cpu->m->stats.tlb_range_flushes++;
     flush_filled_range(cpu, 0, va, len);
 }
@@ -500,6 +553,7 @@ void hv_tlb_flush_kernel_range(HvCpu *cpu, uint64_t va, uint64_t len) {
         for (uint64_t p = first; p < va + len; p += 1ull << HV_TLB_PAGE_BITS) hv_tlb_flush_va_asid(cpu, p, -1);
         return;
     }
+    device_tlb_drop(cpu, 2);
     flush_filled_range(cpu, 1, va, len);
     hv_ijc_reset(cpu, 1);
 }
@@ -632,6 +686,7 @@ void hv_ijc_drop_va(HvCpu *cpu, uint64_t va, int asid) {
 }
 
 void hv_tlb_flush_va_asid(HvCpu *cpu, uint64_t va, int asid) {
+    device_tlb_drop(cpu, 1u << ((va >> 55) & 1));
     /* Tagged addresses may sit in any slot's tag byte, so check by the low 56 bits. */
     uint32_t idx = (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
     hv_ijc_drop_va(cpu, va, asid);
@@ -789,11 +844,14 @@ static inline void note_fill(uint32_t code, uint64_t *bits, uint16_t *slots, uin
     if (n <= cap) *count = n + 1;
 }
 
-static void tlb_fill(HvCpu *cpu, uint64_t va, int el, const HvWalk *w) {
+static void tlb_fill(HvCpu *cpu, uint64_t va, int el, const HvWalk *w, uint64_t device_epoch) {
     if ((va >> 55) & 1) kva_note(va & ~(uint64_t)PAGE_MASK);
     if (w->block_size < (1ull << HV_TLB_PAGE_BITS)) return; /* smaller guest pages: slow path only */
     HvRam *ram = ram_of(cpu->m, w->pa);
-    if (!ram) return;
+    if (!ram) {
+        device_tlb_fill(cpu, va, el, w, device_epoch);
+        return;
+    }
     uint64_t page_pa = w->pa & ~PAGE_MASK;
     if (page_pa < ram->pa || page_pa + PAGE_MASK + 1 - ram->pa > ram->size) return;
     uint64_t pg = (page_pa - ram->pa) >> HV_TLB_PAGE_BITS;
@@ -840,10 +898,13 @@ static void walk_end(HvCpu *cpu) {
 }
 
 uint32_t hv_mmu_access(HvCpu *cpu, uint64_t va, HvAccess acc, int el, uint64_t *pa) {
+    if (device_tlb_lookup(cpu, va, acc, el, pa)) return 0;
     HvWalk w;
     walk_begin(cpu);
+    uint64_t epoch = cpu->pc_state ?
+        __atomic_load_n(&cpu->pc_state->device_epoch[(va >> 55) & 1], __ATOMIC_ACQUIRE) : 0;
     hv_mmu_walk(cpu, va, acc, el, &w);
-    if (!w.fsc) tlb_fill(cpu, va, el, &w);
+    if (!w.fsc) tlb_fill(cpu, va, el, &w, epoch);
     walk_end(cpu);
     if (w.fsc) return w.fsc;
     *pa = w.pa;
@@ -860,6 +921,7 @@ int hv_tlbi_drop_remote_va(HvCpu *target, uint64_t va, int asid) {
     uint32_t c1 = __atomic_load_n(&p->ijc_seq, __ATOMIC_SEQ_CST);
     if (c1 & 1) { if (target->m->stats_interval) target->m->stats.race_kind[1]++; return 0; } /* caching a block it may have looked up through the old mapping */
     if (!((va >> 55) & 1)) stash_drop(p, asid);
+    device_tlb_drop(target, 1u << ((va >> 55) & 1));
     uint32_t idx = (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
     int fetched = 0; /* the target may be running code from the page: it must leave and look again */
     for (int t = 0; t < 3; t++) { /* the slot whatever its tag byte, as hv_tlb_flush_va_asid does */
@@ -907,7 +969,7 @@ const uint32_t *hv_mmu_fetch(HvCpu *cpu, uint64_t va, uint64_t *pa, uint32_t *av
     cpu->m->stats.fetch_walks++;
     walk_begin(cpu);
     hv_mmu_walk(cpu, va, HV_ACC_EXEC, cpu->el, &w);
-    if (!w.fsc) tlb_fill(cpu, va, cpu->el, &w);
+    if (!w.fsc) tlb_fill(cpu, va, cpu->el, &w, UINT64_MAX);
     walk_end(cpu);
     if (w.fsc) {
         hv_raise_abort(cpu, 1, va, w.fsc, 0, w.s1ptw, va);
@@ -944,6 +1006,8 @@ int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags) {
     /* In the page, but where the fast check cannot pass (it allows HV_TLB_ADJ bytes of every access, so a small one in a
        page's last HV_TLB_ADJ bytes misses): a refill would come straight back here. */
     if (bytes <= HV_TLB_ADJ + 1 && off + HV_TLB_ADJ > PAGE_MASK) return 1;
+    uint64_t device_pa;
+    if (device_tlb_lookup(cpu, va, write ? HV_ACC_WRITE : HV_ACC_READ, el, &device_pa)) return 1;
     uint64_t rkey = (va ^ ((uint64_t)flags << 49)) | 1ull;
     if (cpu->pc_state) {
         if (cpu->pc_state->last_refill_key == rkey) {
@@ -955,8 +1019,10 @@ int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags) {
     }
     HvWalk w;
     walk_begin(cpu);
+    uint64_t epoch = cpu->pc_state ?
+        __atomic_load_n(&cpu->pc_state->device_epoch[(va >> 55) & 1], __ATOMIC_ACQUIRE) : 0;
     hv_mmu_walk(cpu, va, write ? HV_ACC_WRITE : HV_ACC_READ, el, &w);
-    if (!w.fsc) tlb_fill(cpu, va, el, &w);
+    if (!w.fsc) tlb_fill(cpu, va, el, &w, epoch);
     walk_end(cpu);
     if (w.fsc) return 1;
     HvTlbEntry *e = hv_tlb_ent(cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
@@ -1068,7 +1134,7 @@ static void *ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags) {
         HvWalk w;
         walk_begin(cpu);
         hv_mmu_walk(cpu, va, HV_ACC_EXEC, kernel ? 1 : 0, &w);
-        if (!w.fsc) tlb_fill(cpu, va, kernel ? 1 : 0, &w);
+        if (!w.fsc) tlb_fill(cpu, va, kernel ? 1 : 0, &w, UINT64_MAX);
         walk_end(cpu);
         if (w.fsc || e->exec_tag != hv_exec_key(va & ~(uint64_t)PAGE_MASK, e->addend)) FAIL(2);
         if (m->stats_interval) m->stats.light_walks++;
@@ -1141,6 +1207,7 @@ static int kernel_entry(const HvTlbEntry *e) {
 }
 
 void hv_tlb_flush_kernel(HvCpu *cpu) {
+    device_tlb_drop(cpu, 2);
     if (cpu->m) cpu->m->stats.tlb_flushes++;
     uint32_t n = cpu->nkernel_fills;
     cpu->nkernel_fills = 0;
@@ -1175,6 +1242,7 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
     HvPerCpu *p = cpu->pc_state;
     HvMachine *m = cpu->m;
     if (old == now) return;
+    device_tlb_drop(cpu, 1);
     static int no_stash = -1; /* HV_NO_STASH: a switch just drops the user entries */
     if (no_stash < 0) no_stash = getenv("HV_NO_STASH") != NULL;
     if (!p || !m || m->watch_va || m->watch_pa || no_stash) {

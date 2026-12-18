@@ -233,6 +233,15 @@ if not "%errorlevel%"=="1" exit /b
 "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "$session=(Get-Process -Id $PID).SessionId; Get-Process explorer -ErrorAction SilentlyContinue | Where-Object {$_.SessionId -eq $session} | Stop-Process -Force; Start-Process (Join-Path $env:SystemRoot 'explorer.exe')"
 pause
 ''')
+    contents[PurePosixPath('/Fix-Login.cmd')] = batch_file(
+        (ROOT / 'tools/windows_login_repair.cmd').read_text(encoding='utf-8'))
+    contents[PurePosixPath('/Repair-Shell-Packages.ps1')] = (
+        ROOT / 'tools/windows_shell_repair.ps1').read_bytes()
+    contents[PurePosixPath('/Repair-Shell-Packages.cmd')] = batch_file(r'''@echo off
+echo Run in the affected Windows user session.
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%~dp0Repair-Shell-Packages.ps1"
+pause
+''')
     contents[PurePosixPath('/Install-GPU-Offline.cmd')] = batch_file(r'''@echo off
 setlocal
 reg.exe query HKLM\SYSTEM\CurrentControlSet\Control\MiniNT >nul 2>&1
@@ -302,6 +311,9 @@ exit /b %result%
         'Run Verify-DirectX.exe when included to test a GPU shader and pixel readback.\r\n'
         'If the desktop or taskbar is missing, open Task Manager (Ctrl+Shift+Esc),\r\n'
         'choose Run new task, browse to WINIOSHELP, and open Recover-Desktop.cmd.\r\n'
+        'Fix-Login.cmd limits the initial desktop wait, with a backup and the original app services retained.\r\n'
+        'Run it as Administrator, or from Windows Recovery Environment use Fix-Login.cmd D: (actual Windows drive).\r\n'
+        'Repair-Shell-Packages.cmd can repair missing XAML dependencies in the affected user session.\r\n'
         'If Windows cannot sign in, start the Windows Recovery Environment Command Prompt.\r\n'
         'Use diskpart, list volume, exit to locate WINIOSHELP and the Windows installation.\r\n'
         'From WINIOSHELP run Install-GPU-Offline.cmd with the Windows drive letter as its argument.\r\n'

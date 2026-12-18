@@ -14,7 +14,12 @@ uint64_t hv_timer_update(HvGic *g, HvCpu *cpu) {
     uint64_t now = hv_counter();
     uint64_t v = one(g, (int)cpu->index, HV_PPI_VTIMER, cpu->cntv_ctl, cpu->cntv_cval, now, cpu->cntvoff);
     uint64_t p = one(g, (int)cpu->index, HV_PPI_PTIMER, cpu->cntp_ctl, cpu->cntp_cval, now, 0);
-    if (!v) return p;
-    if (!p) return v;
-    return v < p ? v : p;
+    uint64_t due = !v ? p : !p ? v : v < p ? v : p;
+    /* A timer can be armed by an MSR or a WFI as well as the dispatcher.
+       Publish every update, so a long chained secondary block can run until
+       its own interrupt is actually due. */
+    cpu->timer_due = due;
+    if (cpu->pc_state)
+        __atomic_store_n(&cpu->pc_state->timer_deadline, due, __ATOMIC_RELEASE);
+    return due;
 }

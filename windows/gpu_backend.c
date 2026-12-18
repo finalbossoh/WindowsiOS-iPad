@@ -48,6 +48,7 @@ typedef struct {
     PROC(virgl_renderer_ctx_attach_resource);
     PROC(virgl_renderer_ctx_detach_resource);
     PROC(virgl_renderer_submit_cmd);
+    PROC(virgl_renderer_create_fence);
     PROC(virgl_renderer_context_create_fence);
     PROC(virgl_renderer_resource_map);
     PROC(virgl_renderer_resource_unmap);
@@ -97,7 +98,9 @@ static void fence_callback(void *cookie, uint32_t ctx, uint32_t ring, uint64_t t
     if (r->done)
         r->done(r->cookie, ctx, ring, token);
 }
-static void legacy_fence(void *cookie, uint32_t token) { fence_callback(cookie, 0, 0, token); }
+static void legacy_fence(void *cookie, uint32_t token) {
+    fence_callback(cookie, 0, 0, WIN_GPU_LEGACY_TOKEN | token);
+}
 static void caps(void *p, uint32_t id, uint32_t version, void *out) {
     ((Renderer *)p)->virgl_renderer_fill_caps(id, version, out);
 }
@@ -107,7 +110,14 @@ static void set_fence_callback(void *p, WinGpuFenceDone done, void *cookie) {
     r->cookie = cookie;
 }
 static int ctx_create(void *p, uint32_t id, uint32_t flags, const char *name, uint32_t n) {
-    return ((Renderer *)p)->virgl_renderer_context_create_with_flags(id, flags, n, name);
+    Renderer *r = p;
+    /* VirGL creates a sub-context and changes EGL's current context. Return
+       to ctx0 so virglrenderer and EGL agree before the next control command. */
+    r->virgl_renderer_force_ctx_0();
+    int result = r->virgl_renderer_context_create_with_flags(id, flags, n, name);
+    r->virgl_renderer_force_ctx_0();
+    if (result) fprintf(stderr, "winvm: renderer context %u capset %u failed (%d)\n", id, flags, result);
+    return result;
 }
 static void ctx_destroy(void *p, uint32_t id) { ((Renderer *)p)->virgl_renderer_context_destroy(id); }
 static int blob_create(void *p, uint32_t id, uint32_t ctx, uint32_t mem, uint32_t flags, uint64_t blob,
@@ -123,10 +133,12 @@ static int blob_create(void *p, uint32_t id, uint32_t ctx, uint32_t mem, uint32_
     return ((Renderer *)p)->virgl_renderer_resource_create_blob(&a);
 }
 static int resource_create(void *p, const uint32_t *description) {
+    Renderer *r = p;
     struct virgl_renderer_resource_create_args a;
     _Static_assert(sizeof a == 44, "virgl resource-create ABI");
     memcpy(&a, description, sizeof a);
-    return ((Renderer *)p)->virgl_renderer_resource_create(&a, NULL, 0);
+    r->virgl_renderer_force_ctx_0();
+    return r->virgl_renderer_resource_create(&a, NULL, 0);
 }
 static void resource_unref(void *p, uint32_t id) { ((Renderer *)p)->virgl_renderer_resource_unref(id); }
 static int attach(void *p, uint32_t id, struct iovec *iov, uint32_t count) {
@@ -146,7 +158,9 @@ static int submit(void *p, uint32_t ctx, void *commands, uint32_t bytes) {
     return ((Renderer *)p)->virgl_renderer_submit_cmd(commands, (int)ctx, (int)(bytes / 4));
 }
 static int fence(void *p, uint32_t ctx, uint32_t ring, uint64_t token) {
-    return ((Renderer *)p)->virgl_renderer_context_create_fence(ctx, 0, ring, token);
+    Renderer *r = p;
+    if (!ctx) return r->virgl_renderer_create_fence((int)(uint32_t)token, 0);
+    return r->virgl_renderer_context_create_fence(ctx, 0, ring, token);
 }
 static int map(void *p, uint32_t id, void **ptr, uint64_t *size, uint32_t *info) {
     Renderer *r = p;
@@ -171,6 +185,7 @@ static int transfer(void *p, uint32_t id, uint32_t ctx, int read, uint32_t level
 static void *texture(void *p, uint32_t id, uint32_t w, uint32_t h, uint32_t format, uint32_t stride,
                      uint32_t offset) {
     Renderer *r = p;
+    r->virgl_renderer_force_ctx_0();
     virgl_renderer_native_handle handle = NULL;
     enum virgl_renderer_native_handle_type native_type =
         r->virgl_renderer_create_handle_for_scanout(id, w, h, format, 0, stride, offset, &handle);
@@ -356,6 +371,7 @@ int win_gpu_backend_open(WinGpuBackend *b, const char *frameworks, char *error, 
     LOAD(virgl_renderer_ctx_attach_resource);
     LOAD(virgl_renderer_ctx_detach_resource);
     LOAD(virgl_renderer_submit_cmd);
+    LOAD(virgl_renderer_create_fence);
     LOAD(virgl_renderer_context_create_fence);
     LOAD(virgl_renderer_resource_map);
     LOAD(virgl_renderer_resource_unmap);
@@ -421,7 +437,24 @@ int win_gpu_backend_open(WinGpuBackend *b, const char *frameworks, char *error, 
         why = "The Windows driver requires a VirGL shadow context for desktop presentation.";
         goto fail;
     }
-    r->eglMakeCurrent(r->egl_display, NULL, NULL, NULL); /* first poll binds on CPU 0 */
+    /* A capset reported by the runtime is insufficient: WDDM requires a
+       working VirGL context for GDI/shadow blits as well as Neptune for D3D.
+       Probe both on the renderer's initialization thread before exposing PCI. */
+    uint32_t shadow = 0;
+    for (unsigned i = 0; i < b->num_capsets; i++)
+        if (b->capsets[i].id == 1 || b->capsets[i].id == 2) shadow = b->capsets[i].id;
+    const uint32_t probes[] = {shadow, 7};
+    for (unsigned i = 0; i < sizeof probes / sizeof probes[0]; i++) {
+        const uint32_t id = UINT32_C(0x7ffffff0) + i;
+        if (!probes[i] || ctx_create(r, id, probes[i], "winios-probe", 12) != 0) {
+            why = i ? "The Neptune context failed its initialization check." :
+                      "The VirGL desktop context failed its initialization check.";
+            goto fail;
+        }
+        ctx_destroy(r, id);
+    }
+    r->virgl_renderer_force_ctx_0();
+    r->eglMakeCurrent(r->egl_display, NULL, NULL, NULL); /* renderer poll binds ctx0 */
     return 0;
 fail:
     if (error && cap)

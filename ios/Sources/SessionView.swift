@@ -6,6 +6,7 @@ struct SessionView: View {
     @ObservedObject var vm: VMViewModel
     @AppStorage("winios.nativeDisplayResolution") private var nativeDisplayResolution = false
     @State private var showRecoveryHelp = false
+    @State private var showStopRecovery = false
     @State private var showExternalStorage = false
     private let uiHaptic = UIImpactFeedbackGenerator(style: .light)
     private var hardwareInputEnabled: Bool { vm.isVMRunning && vm.activeSafariURL == nil && !showExternalStorage }
@@ -89,7 +90,16 @@ struct SessionView: View {
             Button("Open Task Manager", action: openTaskManager)
             Button("Close", role: .cancel) {}
         } message: {
-            Text("In Task Manager select Run new task, then Browse to the WINIOSHELP drive. Run Install-GPU.cmd with administrative privileges and restart to install the 3D driver. Use Recover-Desktop.cmd for a missing taskbar, or Install-GPU-Offline.cmd from Windows Recovery Environment. Run Extend-System-Disk.cmd as Administrator after growing the system image.")
+            Text("In Task Manager select Run new task and browse to WINIOSHELP. Fix-Login.cmd limits the initial desktop wait, and Repair-Shell-Packages.cmd repairs missing shell packages. In Windows Recovery Environment, run Fix-Login.cmd with the letter of your Windows installation. Run Extend-System-Disk.cmd as Administrator after growing the system image.")
+        }
+        .alert("Stop unresponsive Windows?", isPresented: $showStopRecovery) {
+            Button("Stop Windows", role: .destructive) {
+                vm.direct3DEnabled = false
+                WinIOSBridge.shared.stopVM()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Try the Windows power button first. Stopping the virtual machine can discard unsaved Windows work. Basic graphics will be selected for the next boot.")
         }
         .sheet(isPresented: $showExternalStorage) {
             ExternalStorageView(vm: vm)
@@ -576,6 +586,13 @@ struct SessionView: View {
                         WinIOSBridge.shared.sendKeyCombo(withModifiers: [
                             NSNumber(value: 0xe3), NSNumber(value: 0xe0), NSNumber(value: 0xe1)
                         ], key: 0x05)
+                    }
+                    Button("Shut down for basic graphics", systemImage: "display.slash") {
+                        vm.direct3DEnabled = false
+                        WinIOSBridge.shared.pressPowerButton()
+                    }
+                    Button("Stop unresponsive Windows", systemImage: "stop.circle") {
+                        showStopRecovery = true
                     }
                     Button("Recovery tools", systemImage: "wrench.and.screwdriver") {
                         showRecoveryHelp = true

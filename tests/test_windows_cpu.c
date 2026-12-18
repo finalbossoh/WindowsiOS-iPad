@@ -127,6 +127,80 @@ static void test_cpu_counts(void) {
     assert(win_cpu_limit(16) == HV_MAX_CPUS);
 }
 
+static void test_cpu_kick_selection(void) {
+    machine.ncpus = 8;
+    machine.percpu[2].timer_deadline = 100;
+    machine.percpu[5].timer_deadline = 200;
+    assert(win_cpu_kick_mask(&machine, 99, 0, 0) == 0);
+    assert(win_cpu_kick_mask(&machine, 99, 1, 0) == 1);
+    assert(win_cpu_kick_mask(&machine, 100, 1, 0) == ((1u << 2) | 1));
+    assert(win_cpu_kick_mask(&machine, 200, 0, 0) == ((1u << 2) | (1u << 5)));
+    machine.percpu[2].timer_deadline = 0;
+    assert(win_cpu_kick_mask(&machine, 200, 0, 0) == (1u << 5));
+    assert(win_cpu_kick_mask(&machine, 200, 0, 1) == 255);
+    machine.percpu[5].timer_deadline = 0;
+    machine.ncpus = 0;
+}
+
+static void test_device_translation_cache(void) {
+    static uint64_t tables[4 * 512] __attribute__((aligned(4096)));
+    const uint64_t va = 0x8000, pa0 = 0x50000000, pa1 = pa0 + 4096;
+    uint64_t original_tcr = cpu.tcr_el1, original_sctlr = cpu.sctlr_el1, original_ttbr = cpu.ttbr0_el1;
+    machine.nram = 1;
+    machine.ram[0] = (HvRam){.pa = 0x10000, .size = sizeof tables, .host = (uint8_t *)tables};
+    machine.nmmio = 1;
+    machine.mmio[0] = (HvMmio){.pa = pa0, .size = 8192};
+    tables[0] = 0x11000 | 3;
+    tables[512] = 0x12000 | 3;
+    tables[1024] = 0x13000 | 3;
+    uint64_t *pte = &tables[1536 + 8];
+    *pte = pa0 | (1u << 10) | (1u << 6) | 3;
+    cpu.tcr_el1 = 16; /* 48-bit VA, 4 KB pages. */
+    cpu.ttbr0_el1 = 0x10000;
+    cpu.sctlr_el1 = 1;
+    hv_tlb_flush(&cpu);
+    uint64_t pa;
+    assert(hv_mmu_access(&cpu, va, HV_ACC_READ, 0, &pa) == 0 && pa == pa0);
+    uint32_t walks = cpu.pc_state->walk_seq;
+    assert(hv_tlb_refill(&cpu, va, 7u << 3) == 1);
+    assert(hv_mmu_access(&cpu, va + 8, HV_ACC_WRITE, 0, &pa) == 0 && pa == pa0 + 8);
+    assert(cpu.pc_state->walk_seq == walks);
+    assert(hv_tlb_ent(&cpu, 8, 0)->read_tag == HV_TLB_INVALID);
+
+    /* A remapped page must be translated again after both local and remote
+       invalidations, even though the cached entry held only a physical PA. */
+    *pte = pa1 | (1u << 10) | (1u << 6) | 3;
+    hv_tlb_flush_va(&cpu, va);
+    assert(hv_mmu_access(&cpu, va, HV_ACC_READ, 0, &pa) == 0 && pa == pa1);
+    *pte = pa0 | (1u << 10) | (3u << 6) | 3;
+    assert(hv_tlbi_drop_remote_va(&cpu, va, -1) == 1);
+    assert(hv_mmu_access(&cpu, va, HV_ACC_READ, 0, &pa) == 0 && pa == pa0);
+    assert(hv_mmu_access(&cpu, va, HV_ACC_WRITE, 0, &pa) != 0);
+
+    if (getenv("HV_BENCH_CPU")) {
+        const unsigned count = 1000000;
+        clock_t start = clock();
+        for (unsigned i = 0; i < count; i++) {
+            HvWalk w;
+            hv_mmu_walk(&cpu, va, HV_ACC_READ, 0, &w);
+            assert(!w.fsc && w.pa == pa0);
+        }
+        double walks_ms = 1000.0 * (clock() - start) / CLOCKS_PER_SEC;
+        start = clock();
+        for (unsigned i = 0; i < count; i++)
+            assert(hv_mmu_access(&cpu, va, HV_ACC_READ, 0, &pa) == 0 && pa == pa0);
+        printf("Device translations (%u): four-level walk %.3f ms, cached %.3f ms\n",
+               count, walks_ms, 1000.0 * (clock() - start) / CLOCKS_PER_SEC);
+    }
+    cpu.tcr_el1 = original_tcr;
+    cpu.sctlr_el1 = original_sctlr;
+    cpu.ttbr0_el1 = original_ttbr;
+    machine.nram = machine.nmmio = 0;
+    machine.ram[0] = (HvRam){0};
+    machine.mmio[0] = (HvMmio){0};
+    hv_tlb_flush(&cpu);
+}
+
 static void test_write_hints(void) {
     static uint8_t memory[4096];
     uint8_t is_code = 0;
@@ -355,6 +429,8 @@ int main(void) {
     p->cid_chunks = calloc(65536, sizeof *p->cid_chunks);
     assert(p->ijc && p->ucode && p->cid_chunks);
     test_cpu_counts();
+    test_cpu_kick_selection();
+    test_device_translation_cache();
     test_write_hints();
     test_large_tlb_flush();
     test_full_tlb_flush();

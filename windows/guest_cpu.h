@@ -19,4 +19,17 @@ static inline int win_cpu_count(long requested, unsigned long active) {
     return requested > limit ? limit : (int)requested;
 }
 
+/* The primary services virtual I/O at a regular cadence. Secondaries need
+   periodic exits for their own timer events, with a slower safety heartbeat
+   for unanticipated host work. Architectural interrupts still kick directly. */
+static inline uint32_t win_cpu_kick_mask(const HvMachine *m, uint64_t now, int service, int heartbeat) {
+    if (heartbeat) return (UINT32_C(1) << m->ncpus) - 1;
+    uint32_t mask = service ? 1u : 0;
+    for (int i = 0; i < m->ncpus; i++) {
+        uint64_t due = __atomic_load_n(&m->percpu[i].timer_deadline, __ATOMIC_ACQUIRE);
+        if (due && now >= due) mask |= UINT32_C(1) << i;
+    }
+    return mask;
+}
+
 #endif

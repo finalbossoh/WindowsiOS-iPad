@@ -2,6 +2,7 @@
 #include "winvm.h"
 
 #include <CoreFoundation/CoreFoundation.h>
+#include <mach/mach_time.h>
 #include <TargetConditionals.h>
 #include <os/lock.h>
 #if TARGET_OS_IPHONE
@@ -21,6 +22,7 @@
 
 #include "audio_mac.h"
 #include "dispatch.h"
+#include "guest_cpu.h"
 #include "net_slirp.h"
 #include "share.h"
 
@@ -39,6 +41,7 @@ static int share_on;
 static _Atomic int stop_requested;
 static WinRam managed_ram = {.fd = -1};
 static _Atomic int storage_ram_active, ram_pressure, ram_io_error, metal_gpu_ready;
+static char gpu_boot_error[256];
 static _Atomic uint64_t physical_ram_bytes;
 static pthread_t ram_writer, kicker;
 static os_unfair_lock disk_lock = OS_UNFAIR_LOCK_INIT;
@@ -191,6 +194,13 @@ int hv_winvm_save_png(const char *path) {
 int hv_winvm_uses_storage_ram(void) { return atomic_load(&storage_ram_active); }
 uint64_t hv_winvm_physical_ram_bytes(void) { return atomic_load(&physical_ram_bytes); }
 int hv_winvm_metal_gpu_ready(void) { return atomic_load(&metal_gpu_ready); }
+int hv_winvm_metal_gpu_error(char *out, size_t capacity) {
+    if (!out || !capacity || !os_unfair_lock_trylock(&control_lock)) return 0;
+    int present = guest_active && gpu_boot_error[0];
+    if (present) snprintf(out, capacity, "%s", gpu_boot_error);
+    os_unfair_lock_unlock(&control_lock);
+    return present;
+}
 int hv_winvm_external_disk_status(void) {
     int status = atomic_load(&external_disk_status);
     if (status > 0 && __atomic_load_n(&external_disk.failed, __ATOMIC_RELAXED)) return -1;
@@ -216,18 +226,28 @@ int hv_winvm_gpu_stats(HvVirtioGpuStats *stats) {
 
 static void attach_metal_gpu(const char *frameworks) {
     if (!frameworks || !*frameworks || !board.fb) return;
+#if TARGET_OS_IPHONE
+    board.gpu_worker = hv_virtio_gpu_create_worker(&m, board.pcie, frameworks, &board.fb->gpu,
+                                                   gpu_boot_error, sizeof gpu_boot_error);
+    if (!board.gpu_worker) {
+        fprintf(stderr, "winvm: %s; using RAM framebuffer\n", gpu_boot_error);
+        return;
+    }
+#else
     WinGpuBackend backend;
-    char error[256] = {0};
-    if (win_gpu_backend_open(&backend, frameworks, error, sizeof error) != 0) {
-        fprintf(stderr, "winvm: %s; using RAM framebuffer\n", error);
+    if (win_gpu_backend_open(&backend, frameworks, gpu_boot_error, sizeof gpu_boot_error) != 0) {
+        fprintf(stderr, "winvm: %s; using RAM framebuffer\n", gpu_boot_error);
         return;
     }
     board.fb->gpu = hv_virtio_gpu_create(&m, board.pcie, &backend);
     if (!board.fb->gpu) {
         backend.destroy(backend.opaque);
+        snprintf(gpu_boot_error, sizeof gpu_boot_error, "Could not attach VirtIO GPU");
         fprintf(stderr, "winvm: could not attach VirtIO GPU; using RAM framebuffer\n");
         return;
     }
+#endif
+    gpu_boot_error[0] = 0;
     atomic_store(&metal_gpu_ready, 1);
 }
 
@@ -305,6 +325,7 @@ int hv_winvm_create(const HvWinVmConfig *c, char *err, size_t errlen) {
     /* Defer synchronous guest NVMe FLUSH fsyncs on iOS APFS NAND; explicit host checkpoints call hv_disk_sync(). */
     if (!getenv("HV_FLUSH")) hv_knob[HV_K_FLUSH] = 1;
 #endif
+    gpu_boot_error[0] = 0;
 
     m.log = c->log;
     m.stats_interval = c->stats_interval;
@@ -371,6 +392,11 @@ int hv_winvm_create(const HvWinVmConfig *c, char *err, size_t errlen) {
     return 0;
 
 failed:
+    if (board.gpu_worker) {
+        hv_virtio_gpu_stop_worker(board.gpu_worker);
+        board.gpu_worker = NULL;
+        if (board.fb) board.fb->gpu = NULL;
+    }
     close_boot_files();
     if (machine_started) hv_machine_free(&m);
     win_ram_close(&managed_ram);
@@ -381,14 +407,29 @@ failed:
 
 static void *kicker_thread(void *unused) {
     (void)unused;
-    while (!atomic_load_explicit(&stop_requested, memory_order_relaxed)) {
 #if TARGET_OS_IPHONE
-        usleep(2500);
-#else
+    /* Avoid preempting all eight translated vCPUs for CPU0's device poll.
+       mach_absolute_time is the same 24 MHz counter used by the board. */
+    uint64_t next_service = 0, next_heartbeat = 0;
+    while (!atomic_load_explicit(&stop_requested, memory_order_relaxed)) {
+        uint64_t now = mach_absolute_time();
+        int service = now >= next_service, heartbeat = now >= next_heartbeat;
+        uint32_t mask = win_cpu_kick_mask(&m, now, service, heartbeat);
+        while (mask) {
+            unsigned index = (unsigned)__builtin_ctz(mask);
+            mask &= mask - 1;
+            if (m.cpus[index]) hv_cpu_kick(m.cpus[index]);
+        }
+        if (service) next_service = now + 48000;    /* 2 ms */
+        if (heartbeat) next_heartbeat = now + 240000; /* 10 ms */
         usleep(1000);
-#endif
+    }
+#else
+    while (!atomic_load_explicit(&stop_requested, memory_order_relaxed)) {
+        usleep(1000);
         hv_machine_kick_all(&m);
     }
+#endif
     return NULL;
 }
 
@@ -583,8 +624,7 @@ static void *cpu0_thread(void *unused) {
 void hv_winvm_start(int spawn_cpu0, void (*on_exit)(int reason)) {
     exit_cb = on_exit;
 #if TARGET_OS_IPHONE
-    if (board.fb && board.fb->gpu)
-        board.gpu_worker = hv_virtio_gpu_start_worker(&m, board.fb->gpu);
+    hv_virtio_gpu_resume_worker(board.gpu_worker);
 #endif
     if (pthread_create(&kicker, NULL, kicker_thread, NULL) != 0) kicker = 0;
     if (managed_ram.file_backed && pthread_create(&ram_writer, NULL, ram_writer_thread, NULL) != 0) {
@@ -618,8 +658,8 @@ void hv_winvm_stop(void) {
     for (int i = 0; i < ncpus; i++) cpus[i].halted = 3;
     hv_machine_kick_all(&m);
     for (int i = 0; i < ncpus; i++) hv_cpu_wake(&cpus[i]);
-    hv_winvm_flush_disks();
     os_unfair_lock_unlock(&control_lock);
+    hv_winvm_flush_disks();
 }
 
 void hv_winvm_power_button(void) {
@@ -686,10 +726,10 @@ void hv_winvm_usb_stats(int *kbd_ready, int *tab_ready, uint64_t *delivered) {
     os_unfair_lock_unlock(&control_lock);
 }
 
-void hv_winvm_engine_stats(uint64_t *jit_used_bytes, uint64_t *jit_cap_bytes,
+int hv_winvm_engine_stats(uint64_t *jit_used_bytes, uint64_t *jit_cap_bytes,
                            uint64_t *jit_full_flushes, uint64_t *wfi_ticks,
                            uint64_t *jit_resets, uint64_t *jit_reused) {
-    os_unfair_lock_lock(&control_lock);
+    if (!os_unfair_lock_trylock(&control_lock)) return 0;
     if (jit_used_bytes) *jit_used_bytes = guest_active ? (uint64_t)__atomic_load_n(&m.jit.used, __ATOMIC_RELAXED) * 4ull : 0;
     if (jit_cap_bytes) *jit_cap_bytes = guest_active ? (uint64_t)m.jit.capacity * 4ull : 0;
     if (jit_full_flushes) *jit_full_flushes = guest_active ? __atomic_load_n(&m.stats.flush_full, __ATOMIC_RELAXED) : 0;
@@ -697,4 +737,5 @@ void hv_winvm_engine_stats(uint64_t *jit_used_bytes, uint64_t *jit_cap_bytes,
     if (jit_resets) *jit_resets = guest_active ? __atomic_load_n(&m.stats.block_flushes, __ATOMIC_RELAXED) : 0;
     if (jit_reused) *jit_reused = guest_active ? __atomic_load_n(&m.stats.translations_reused, __ATOMIC_RELAXED) : 0;
     os_unfair_lock_unlock(&control_lock);
+    return 1;
 }

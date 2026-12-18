@@ -34,11 +34,19 @@ Windows 첫 부팅의 **Getting devices ready**에서 멈추면 다음 부팅 �
 
 작업 표시줄이 나타나지 않으면 작업 관리자의 **Run new task**에서 WINIOSHELP 드라이브의 `Recover-Desktop.cmd`를 실행하고 Explorer 재시작을 확인합니다. Windows 로그인 화면도 이용하기 어렵고 Windows 복구 환경을 열 수 있다면 **고급 옵션 → 명령 프롬프트**에서 `diskpart`, `list volume`, `exit` 순서로 드라이브 문자를 확인합니다. WINIOSHELP 드라이브의 `Install-GPU-Offline.cmd D:`를 실행하며 `D:`는 실제 Windows 설치 드라이브로 바꿉니다. Windows를 재시작하면 설치된 드라이버를 검색합니다. [Microsoft DISM 오프라인 드라이버 설치](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/add-and-remove-drivers-to-an-offline-windows-image)
 
+암호를 입력한 뒤 기존 바탕 화면으로 전환되지 않으면 WINIOSHELP의 `Fix-Login.cmd`를 관리자 권한으로 실행합니다. 로그인 시 앱 준비 및 데스크톱 전환을 기다리는 설정을 최대 30초로 조정하고, Windows Temp 폴더에 복원용 명령 파일을 저장합니다. 작업 관리자까지 열리지 않으면 Windows 복구 환경의 명령 프롬프트에서 `Fix-Login.cmd D:`를 실행합니다. Windows가 있는 드라이브 문자를 먼저 확인합니다. [Microsoft Q&A 로그인 지연 완화 방법](https://learn.microsoft.com/en-us/answers/questions/1691845/azure-wvd-black-blinking-screen)
+
+Windows의 작업 표시줄이나 시작 메뉴에 필요한 XAML 패키지 등록이 누락된 경우 해당 Windows 사용자 세션에서 `Repair-Shell-Packages.cmd`를 실행할 수 있습니다. 도구는 실제 설치 경로를 확인하고 누락된 패키지 등록을 시도한 뒤 사용자가 동의하면 Explorer 및 셸을 재시작합니다. [Microsoft KB5072911](https://support.microsoft.com/en-us/servicing/os/windows/docs/2025/11/kb5072911-explorer-the-start-menu-and-other-xaml-dependent-apps-might-not-start-or-close-unexpectedl)
+
+가속을 켰을 때 Windows 로고 뒤 검은 화면이 나오면 **Display & Recovery → Shut down for basic graphics**를 이용합니다. 정상 종료 후 다음 부팅에서는 기본 그래픽으로 시작할 수 있습니다. Windows가 전원 버튼에 응답하지 않는 경우의 **Stop unresponsive Windows**는 VM 정지를 확인하는 대화상자를 표시합니다.
+
 기존 앱에서도 빌드 아티팩트의 `WindowsiOS-DirectX-ARM64.iso`를 Shared 폴더에 넣고 Windows에서 마운트해 같은 도구를 실행할 수 있습니다.
 
 Direct3D 11은 실험적입니다. VirtIO 큐, 펜스, 스캔아웃 전환에는 호스트 테스트가 있습니다. 실제 iPad에서 드라이버 초기화와 GPU 셰이더 결과를 확인하는 단계가 남아 있습니다.
 
 VirtIO GPU가 PCI 구성 및 큐별 MSI-X 벡터 설정을 지원합니다. WDDM v0.6이 기존 드라이버 설치 후 벡터를 설정하다 실패하는 문제를 수정했습니다. `boot_status.txt`에서 `gpu_guest_driver_ready: true`, `gpu_control_requests`, `gpu_3d_submissions`를 확인하면 드라이버 초기화와 실제 3D 명령 전송을 구분할 수 있습니다. `display_present_rate_hz`는 iPad에서 표시를 완료한 프레임의 빈도입니다.
+
+렌더러를 사용하는 전용 스레드에서 EGL 초기화와 VirGL·Neptune 컨텍스트 검증을 먼저 수행합니다. 검증에 실패하면 기본 프레임버퍼로 부팅하며 `gpu_backend_init_error`에 원인을 기록합니다. Windows의 VirGL 그림 그리기 명령에서 뒤늦게 초기화되는 컨텍스트로 리소스를 연결할 수 있도록 처리하고, 컨텍스트 0을 사용하는 전송 및 펜스도 지원합니다. `gpu_context_failures`, `gpu_context_recoveries`, `gpu_first_error_context`에서 해당 동작을 확인할 수 있습니다.
 
 `WindowsiOS-DisplaySetup.zip`이 Shared 폴더에 있으면 게스트 브라우저에서 `http://10.0.2.4/WindowsiOS-DisplaySetup.zip`으로 받아 압축을 풉니다. 관리자로 `Install-Display-Driver.cmd`를 실행하고 Windows를 재시작한 뒤 `Check-Display.cmd`를 실행합니다. 이 도구는 VirtIO 어댑터에서 셰이더 실행과 픽셀 읽기를 검사합니다. 오버워치 설치 전 하드웨어 기능 수준 11_0 이상을 확인합니다. [오버워치 시스템 요구 사항](https://store.steampowered.com/app/2357570/Overwatch/)
 
@@ -75,6 +83,8 @@ iPad 부팅 화면의 **Guest CPU**에서 가상 CPU 수를 조절합니다. 기
 **Fast desktop settings**를 누르면 4 vCPU(기기 상한에 맞춰 조절), 4GiB RAM, Automatic을 선택합니다. 여러 코어가 같은 ARM64 코드 블록을 동시에 요청하는 경우 이미 생성 중인 변환을 재사용합니다. `jit_reused_translations`와 `jit_total_resets`에서 실제 재사용 횟수와 JIT 초기화 횟수를 확인할 수 있습니다.
 
 전체 TLB 초기화는 실제 캐시된 슬롯을 중심으로 처리하며, 코드 페이지가 바뀔 때 해당 페이지에 연결된 JIT 분기를 찾아 무효화합니다. PCIe BAR 주소 변환에도 페이지 기반 캐시를 적용합니다. 앱 가용 메모리가 4GiB 이상인 iPad에서는 512MiB JIT 캐시를 시도하고 필요하면 기존 384MiB 크기로 실행합니다.
+
+PCIe와 그래픽 장치의 메모리 접근에 사용하는 게스트 물리 주소 변환을 vCPU별로 캐싱합니다. 페이지 테이블 무효화 시 캐시를 지우며, 실제 장치 접근은 PCIe 및 GPU의 기존 검증 경로를 통과합니다. 또한 I/O를 처리하는 vCPU 0과 각 코어의 타이머에 맞춰 JIT 실행을 중단하는 횟수를 줄입니다. 그래픽 명령은 작은 단위로 처리해 CPU의 장치 접근이 오래 대기하는 시간을 줄입니다.
 
 여러 작업을 동시에 실행한다면 4개와 6개로 같은 작업의 완료 시간을 비교해 보세요. 가상 CPU마다 변환 캐시와 스레드가 필요합니다. 화면 반응이 느려지거나 메모리가 부족해지면 Windows를 종료한 뒤 개수를 줄이세요.
 

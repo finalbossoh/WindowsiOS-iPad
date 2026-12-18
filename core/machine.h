@@ -167,6 +167,7 @@ typedef struct HvPerCpu {
     pthread_mutex_t wake_mu;
     pthread_cond_t wake_cv;
     int wake_pending;
+    uint64_t timer_deadline; /* host counter, published by this vCPU for the kicker */
     /* Work other CPUs ask of this one (only the owner may touch its TLB and
        branch cache while it runs). Posting bumps req_seq; the owner does the
        work at its next dispatcher entry and publishes ack_seq. */
@@ -181,6 +182,13 @@ typedef struct HvPerCpu {
     int active, tlb_live;
     uint32_t walk_seq;           /* odd while it walks page tables and fills its TLB (see hv_tlbi_drop_remote_va) */
     uint32_t ijc_seq;            /* odd while it checks a block's mapping in its TLB and caches it (hv_ijc_fill_checked) */
+    /* Device pages cannot be installed in the generated-code TLB, since a
+       BAR mapping can change while its guest physical address stays valid.
+       Cache only their stage-1 physical translations for the C access path. */
+#define HV_DEVICE_TLB_SIZE 256
+    struct { uint64_t tag, pa, epoch; unsigned permissions; } device_tlb[HV_DEVICE_TLB_SIZE];
+    uint64_t device_epoch[2];
+    uint32_t device_tlb_used;
     HvTlbStash stash[HV_STASHES];
     uint64_t stash_clock;
     /* Bloom filters for >4 KB block/large-page descriptors expanded into 4 KB TLB entries,

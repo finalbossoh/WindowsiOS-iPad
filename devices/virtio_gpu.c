@@ -8,7 +8,7 @@
 
 #define MAX_RES 1024
 #define RESOURCE_BUCKETS (MAX_RES * 2)
-#define MAX_CTX 128
+#define MAX_CTX 256
 #define MAX_PENDING 512
 #define FENCE_BUCKETS (MAX_PENDING * 2)
 #define MAX_COMMAND (16u << 20)
@@ -34,6 +34,13 @@ typedef struct Resource {
     uint32_t niov;
     struct Resource *next;
 } Resource;
+typedef struct GpuContext {
+    uint32_t id, capset;
+    unsigned active, attempts;
+    /* WDDM can attach allocations before its shadow context is initialized.
+       Resolve those attachments once the context's API is known. */
+    uint64_t deferred[MAX_RES / 64];
+} GpuContext;
 typedef struct Pending {
     struct Pending *next;
     struct Pending *hash_next;
@@ -54,16 +61,20 @@ struct HvVirtioGpu {
     Resource *resource_buckets[RESOURCE_BUCKETS];
     Resource *mappings[MAX_RES], *last_map;
     unsigned mapping_count;
-    uint32_t contexts[MAX_CTX];
+    GpuContext contexts[MAX_CTX];
     uint64_t allocated, next_fence;
+    uint32_t next_legacy_fence;
     uint64_t control_requests;
     uint64_t control_errors;
     uint64_t submissions, submitted_bytes, readbacks;
+    uint64_t context_failures, context_recoveries, deferred_attachments;
     void (*wake)(void *);
     void *wake_opaque;
     unsigned interrupt_pending;
     uint32_t last_command;
     uint32_t last_failed_command, last_error;
+    uint32_t first_failed_command, first_error, first_error_context, last_error_context;
+    int last_backend_error;
     uint8_t *command_buffer;
     size_t command_buffer_size;
     pthread_mutex_t fence_mu;
@@ -93,6 +104,17 @@ static uint64_t u64(const void *p) {
     return v;
 }
 static void w32(void *p, uint32_t v) { memcpy(p, &v, 4); }
+static void record_error(HvVirtioGpu *g, uint32_t command, uint32_t ctx, uint32_t status) {
+    if (!g->control_errors) {
+        g->first_failed_command = command;
+        g->first_error = status;
+        g->first_error_context = ctx;
+    }
+    g->control_errors++;
+    g->last_failed_command = command;
+    g->last_error = status;
+    g->last_error_context = ctx;
+}
 static unsigned resource_bucket(uint32_t id) {
     uint32_t hash = (id ^ (id >> 16)) * UINT32_C(0x9e3779b9);
     return (hash ^ (hash >> 16)) & (RESOURCE_BUCKETS - 1);
@@ -102,13 +124,23 @@ static Resource *resource(HvVirtioGpu *g, uint32_t id) {
         if (r->id == id) return r;
     return NULL;
 }
+static GpuContext *context_record(HvVirtioGpu *g, uint32_t id, int create) {
+    if (!id) return NULL;
+    GpuContext *preferred = &g->contexts[id % MAX_CTX];
+    if (preferred->id == id) return preferred;
+    GpuContext *empty = preferred->id ? NULL : preferred;
+    for (unsigned i = 0; i < MAX_CTX; i++) {
+        GpuContext *c = &g->contexts[i];
+        if (c->id == id) return c;
+        if (!empty && !c->id) empty = c;
+    }
+    if (!create || !empty) return NULL;
+    empty->id = id;
+    return empty;
+}
 static int context(HvVirtioGpu *g, uint32_t id) {
-    if (!id)
-        return 0;
-    for (unsigned i = 0; i < MAX_CTX; i++)
-        if (g->contexts[i] == id)
-            return 1;
-    return 0;
+    GpuContext *c = context_record(g, id, 0);
+    return c && c->active;
 }
 static uint32_t fourcc(uint32_t format) {
     if (format == 1 || format == 2)
@@ -122,6 +154,76 @@ static WinGpuCapset *capset(HvVirtioGpu *g, uint32_t id) {
         if (g->backend.capsets[i].id == id)
             return &g->backend.capsets[i];
     return NULL;
+}
+static uint32_t shadow_capset(HvVirtioGpu *g) {
+    if (capset(g, 2)) return 2;
+    return capset(g, 1) ? 1 : 0;
+}
+static uint32_t start_context(HvVirtioGpu *g, GpuContext *c, uint32_t api,
+                              const char *name, uint32_t name_len, int recovered) {
+    if (!capset(g, api)) return BAD_PARAMETER;
+    if (c->active) return c->capset == api ? OK : BAD_CONTEXT;
+    c->capset = api;
+    c->attempts++;
+    int result = g->backend.context_create(g->backend.opaque, c->id, api, name, name_len);
+    if (result) {
+        g->context_failures++;
+        g->last_backend_error = result;
+        return BAD;
+    }
+    c->active = 1;
+    if (recovered) g->context_recoveries++;
+    for (unsigned word = 0; word < MAX_RES / 64; word++) {
+        uint64_t bits = c->deferred[word];
+        c->deferred[word] = 0;
+        while (bits) {
+            unsigned bit = (unsigned)__builtin_ctzll(bits);
+            bits &= bits - 1;
+            Resource *r = &g->resources[word * 64 + bit];
+            if (r->id && r->blob) {
+                g->backend.context_resource(g->backend.opaque, c->id, r->id, 1);
+                if (!r->owner) r->owner = c->id;
+            }
+        }
+    }
+    return OK;
+}
+/* Retry an explicitly requested context once. Infer VirGL only for typed
+   VirGL resources or a complete, recognizable WDDM desktop command stream. */
+static uint32_t assure_context(HvVirtioGpu *g, uint32_t id, int shadow) {
+    GpuContext *c = context_record(g, id, shadow);
+    if (!c) return BAD_CONTEXT;
+    if (c->active) return OK;
+    if (c->attempts >= 2) return BAD_CONTEXT;
+    uint32_t api = c->capset ? c->capset : shadow ? shadow_capset(g) : 0;
+    if (!api) return BAD_CONTEXT;
+    const char name[] = "winios-shadow";
+    return start_context(g, c, api, name, sizeof name - 1, 1);
+}
+
+/* These two VirGL packets are the shadow-to-primary paths emitted by the
+   Windows WDDM kernel driver. Validate complete packets and real resources
+   before using them to identify an otherwise unknown graphics context. */
+static int desktop_stream(HvVirtioGpu *g, const uint8_t *data, uint32_t bytes, uint32_t *destination) {
+    *destination = 0;
+    if (!bytes || bytes % 4) return 0;
+    for (uint32_t at = 0; at < bytes;) {
+        uint32_t header = u32(data + at), words = header >> 16;
+        uint32_t len = (words + 1) * 4;
+        if (len > bytes - at) return 0;
+        Resource *dst = NULL;
+        if ((header & 0xffff) == 17 && words == 13) {
+            dst = resource(g, u32(data + at + 4));
+            Resource *src = resource(g, u32(data + at + 24));
+            if (!src || !src->blob || !dst || !dst->blob) return 0;
+            if (dst->id == g->scanout) *destination = dst->id;
+        } else if ((header & 0xffff) == 49 && words == 10) {
+            dst = resource(g, u32(data + at + 4));
+            if (!dst || dst->blob != 1) return 0;
+        } else return 0;
+        at += len;
+    }
+    return 1;
 }
 static void clear_scanout(HvVirtioGpu *g) {
     if (g->texture)
@@ -172,9 +274,7 @@ static void readback_scanout(HvVirtioGpu *g) {
     g->readback_pending = 0;
     Resource *r = resource(g, g->scanout);
     if (g->backend.readback(g->backend.opaque, r->id, r->width, r->height, r->width * 4, r->pixels)) {
-        g->control_errors++;
-        g->last_failed_command = 0x104; /* scanout readback after a host fence */
-        g->last_error = BAD;
+        record_error(g, 0x104, r->owner, BAD); /* scanout readback after a host fence */
         return;
     }
     g->readbacks++;
@@ -216,6 +316,10 @@ static void unref(HvVirtioGpu *g, Resource *r) {
         unmap(g, r);
         g->backend.resource_unref(g->backend.opaque, r->id);
     }
+    unsigned slot = (unsigned)(r - g->resources);
+    for (unsigned i = 0; i < MAX_CTX; i++)
+        if (g->contexts[i].id && !g->contexts[i].active)
+            g->contexts[i].deferred[slot / 64] &= ~(UINT64_C(1) << (slot % 64));
     free(r->pixels);
     free(r->iov);
     g->allocated -= r->size;
@@ -382,7 +486,11 @@ static int defer_fence(HvVirtioGpu *g, const HvVirtqElem *e, const uint8_t *resp
     }
     p->context = ctx;
     p->ring = ring;
-    p->token = ++g->next_fence;
+    if (ctx) p->token = ++g->next_fence;
+    else {
+        if (!++g->next_legacy_fence) ++g->next_legacy_fence;
+        p->token = WIN_GPU_LEGACY_TOKEN | g->next_legacy_fence;
+    }
     p->publish = publish;
     if (publish) {
         Resource *r = resource(g, g->scanout);
@@ -403,7 +511,10 @@ static int defer_fence(HvVirtioGpu *g, const HvVirtqElem *e, const uint8_t *resp
     p->hash_next = g->fence_buckets[bucket];
     g->fence_buckets[bucket] = p;
     pthread_mutex_unlock(&g->fence_mu);
-    if (g->backend.fence(g->backend.opaque, ctx, ring, p->token)) {
+    int result = g->backend.fence(g->backend.opaque, ctx, ring, p->token);
+    if (result) {
+        record_error(g, e ? g->last_command : 0x104, ctx, BAD);
+        g->last_backend_error = result;
         pthread_mutex_lock(&g->fence_mu);
         w32(p->response, BAD);
         if (!p->done) {
@@ -422,8 +533,9 @@ static void schedule_scanout_fence(HvVirtioGpu *g) {
         if (now && now < g->scanout_present_until) return;
     }
     Resource *r = resource(g, g->scanout);
-    if (r && context(g, r->owner)) {
-        if (defer_fence(g, NULL, NULL, r->owner, 0, 1)) return;
+    if (r && (r->blob == 2 || context(g, r->owner))) {
+        uint32_t owner = context(g, r->owner) ? r->owner : 0;
+        if (defer_fence(g, NULL, NULL, owner, 0, 1)) return;
     } else if (r) {
         update_scanout(g, (WinFrameRect){0});
     }
@@ -551,9 +663,19 @@ static uint32_t command(HvVirtioGpu *g, const uint8_t *p, size_t n, uint8_t *out
         RES(u32(p + 48));
         uint32_t w = u32(p + 32), h = u32(p + 36);
         uint64_t off = u64(p + 40);
-        if (r->blob || a > r->width || w > r->width - a || b > r->height || h > r->height - b)
+        if (r->blob == 1 || a > r->width || w > r->width - a || b > r->height || h > r->height - b)
             return BAD_PARAMETER;
         if (!w || !h) return OK;
+        if (r->blob == 2) {
+            WinGpuBox box = {a, b, 0, w, h, 1};
+            if (g->backend.transfer(g->backend.opaque, r->id, 0, 0, 0, 0, 0, &box, off))
+                return BAD;
+            if (r->id == g->scanout) {
+                r->owner = 0;
+                *scanout_changed = 1;
+            }
+            return OK;
+        }
         uint64_t span = ((uint64_t)(h - 1) * r->width + w) * 4;
         if (off > r->backing_size || span > r->backing_size - off)
             return BAD_PARAMETER;
@@ -581,7 +703,7 @@ static uint32_t command(HvVirtioGpu *g, const uint8_t *p, size_t n, uint8_t *out
             return BAD_PARAMETER;
         uint64_t total;
         struct iovec *iov = backing(g, p + 32, n - 32, b, &total);
-        if (!iov || total < r->size) {
+        if (!iov || (!r->blob && total < r->size)) {
             free(iov);
             return BAD_PARAMETER;
         }
@@ -642,10 +764,11 @@ static uint32_t command(HvVirtioGpu *g, const uint8_t *p, size_t n, uint8_t *out
         NEED(56);
         uint32_t flags = u32(p + 32), count = u32(p + 36);
         uint64_t size = u64(p + 48), total = 0;
-        if (!a || resource(g, a) || b < 1 || b > 3 || (flags & ~7u) || (!context(g, ctx) && b != 1))
+        if (!a || resource(g, a) || b < 1 || b > 3 || (flags & ~7u))
             return BAD_PARAMETER;
+        if (b != 1 && assure_context(g, ctx, 0) != OK) return BAD_CONTEXT;
         struct iovec *iov = count ? backing(g, p + 56, n - 56, count, &total) : NULL;
-        if ((count && !iov) || (b == 1 && total < size)) {
+        if ((count && !iov) || ((b == 1 || b == 3) && total < size)) {
             free(iov);
             return BAD_PARAMETER;
         }
@@ -720,22 +843,16 @@ static uint32_t command(HvVirtioGpu *g, const uint8_t *p, size_t n, uint8_t *out
     }
     case 0x200: {
         NEED(96);
-        if (!ctx || context(g, ctx) || a > 64 || !capset(g, b))
+        uint32_t api = b ? b : shadow_capset(g);
+        if (!ctx || a > 64 || !capset(g, api))
             return BAD_PARAMETER;
-        for (unsigned i = 0; i < MAX_CTX; i++) {
-            if (!g->contexts[i]) {
-                if (g->backend.context_create(g->backend.opaque, ctx, b, (const char *)p + 32, a))
-                    return BAD;
-                g->contexts[i] = ctx;
-                return OK;
-            }
-        }
-        return OOM;
+        GpuContext *c = context_record(g, ctx, 1);
+        return c ? start_context(g, c, api, (const char *)p + 32, a, 0) : OOM;
     }
-    case 0x201:
-        if (!context(g, ctx))
-            return BAD_CONTEXT;
-        g->backend.context_destroy(g->backend.opaque, ctx);
+    case 0x201: {
+        GpuContext *c = context_record(g, ctx, 0);
+        if (!c) return BAD_CONTEXT;
+        if (c->active) g->backend.context_destroy(g->backend.opaque, ctx);
         pthread_mutex_lock(&g->fence_mu);
         for (Pending *q = g->pending; q; q = q->next)
             if (q->context == ctx) {
@@ -746,22 +863,37 @@ static uint32_t command(HvVirtioGpu *g, const uint8_t *p, size_t n, uint8_t *out
                 }
             }
         pthread_mutex_unlock(&g->fence_mu);
-        for (unsigned i = 0; i < MAX_CTX; i++)
-            if (g->contexts[i] == ctx)
-                g->contexts[i] = 0;
+        memset(c, 0, sizeof *c);
         return OK;
+    }
     case 0x202:
-    case 0x203:
+    case 0x203: {
         NEED(32);
-        if (!context(g, ctx))
-            return BAD_CONTEXT;
         RES(a);
-        if (!r->blob)
-            return BAD_RESOURCE;
+        if (!r->blob) return BAD_RESOURCE;
+        GpuContext *c = context_record(g, ctx, op == 0x202);
+        if (!c) return BAD_CONTEXT;
+        if (!c->active) {
+            unsigned slot = (unsigned)(r - g->resources);
+            uint64_t mask = UINT64_C(1) << (slot % 64);
+            if (op == 0x203) {
+                c->deferred[slot / 64] &= ~mask;
+                return OK;
+            }
+            if (c->capset) {
+                uint32_t status = assure_context(g, ctx, 0);
+                if (status != OK) return status;
+            } else {
+                if (!(c->deferred[slot / 64] & mask)) g->deferred_attachments++;
+                c->deferred[slot / 64] |= mask;
+                return OK;
+            }
+        }
         g->backend.context_resource(g->backend.opaque, ctx, a, op == 0x202);
         if (op == 0x202 && !r->owner)
             r->owner = ctx;
         return OK;
+    }
     case 0x204: {
         NEED(72);
         uint32_t desc[11];
@@ -797,11 +929,13 @@ static uint32_t command(HvVirtioGpu *g, const uint8_t *p, size_t n, uint8_t *out
     case 0x205:
     case 0x206: {
         NEED(72);
-        if (!context(g, ctx))
-            return BAD_CONTEXT;
         RES(u32(p + 56));
         if (!r->blob)
             return BAD_RESOURCE;
+        /* The driver also emits context-zero transfers of legacy typed
+           resources. virglrenderer handles these on its global context. */
+        uint32_t ctx_status = !ctx && r->blob == 2 ? OK : assure_context(g, ctx, r->blob == 2);
+        if (ctx_status != OK) return ctx_status;
         WinGpuBox box;
         memcpy(&box, p + 24, sizeof box);
         if (g->backend.transfer(g->backend.opaque, r->id, ctx, op == 0x206, u32(p + 60), u32(p + 64),
@@ -817,19 +951,34 @@ static uint32_t command(HvVirtioGpu *g, const uint8_t *p, size_t n, uint8_t *out
                         hv_dma_written(g->vio.m, ram->pa + (at - base), r->iov[i].iov_len);
                 }
             }
+        } else if (r->id == g->scanout) {
+            r->owner = ctx;
+            *scanout_changed = 1;
         }
         return OK;
     }
-    case 0x207:
+    case 0x207: {
         NEED(32);
-        if (!context(g, ctx))
-            return BAD_CONTEXT;
         if (!a || a % 4 || a > n - 32)
             return BAD_PARAMETER;
+        uint32_t destination = 0;
+        GpuContext *c = context_record(g, ctx, 0);
+        int desktop = (!c || !c->capset || c->capset == 1 || c->capset == 2) &&
+                      desktop_stream(g, p + 32, a, &destination);
+        uint32_t ctx_status = assure_context(g, ctx, desktop);
+        if (ctx_status != OK) return ctx_status;
         if (g->backend.submit(g->backend.opaque, ctx, (void *)(p + 32), a)) return BAD;
         g->submissions++;
         g->submitted_bytes += a;
+        if (desktop && destination) {
+            Resource *primary = resource(g, destination);
+            if (primary) {
+                primary->owner = ctx;
+                *scanout_changed = 1;
+            }
+        }
         return OK;
+    }
     case 0x208: {
         NEED(40);
         RES(a);
@@ -885,11 +1034,12 @@ static uint8_t *command_buffer(HvVirtioGpu *g, size_t bytes) {
     return g->command_buffer;
 }
 
-static void drain_queue(HvVirtio *v, int qi) {
+static unsigned drain_queue(HvVirtio *v, int qi, unsigned budget) {
     HvVirtioGpu *g = v->dev;
     HvVirtqElem e;
     int popped;
-    for (unsigned batch = 0; batch < QUEUE_BATCH && (popped = hv_virtq_pop(v, qi, &e)) != 0; batch++) {
+    unsigned batch = 0;
+    for (; batch < budget && (popped = hv_virtq_pop(v, qi, &e)) != 0; batch++) {
         if (qi == 1) {
             uint8_t p[56];
             if (popped > 0 && hv_virtq_read(v, &e, 0, p, sizeof p) == sizeof p &&
@@ -947,30 +1097,30 @@ static void drain_queue(HvVirtio *v, int qi) {
             size = 24;
         }
         if (status >= BAD) {
-            g->control_errors++;
-            g->last_failed_command = u32(header);
-            g->last_error = status;
+            record_error(g, u32(header), u32(header + 16), status);
         }
         w32(out, status);
         uint32_t flags = u32(header + 4);
         uint32_t ctx = u32(header + 16);
         uint32_t owner = 0;
+        int publish_fence = 0;
         if (status == OK && scanout_changed) {
             Resource *r = resource(g, g->scanout);
-            if (r && r->blob && context(g, r->owner))
+            if (r && r->blob && context(g, r->owner)) {
                 owner = r->owner;
-            else
-                update_scanout(g, damage);
+                publish_fence = 1;
+            } else if (r && r->blob == 2) publish_fence = 1;
+            else update_scanout(g, damage);
         }
         if (!ctx) ctx = owner;
-        if (status == OK && context(g, ctx) && (flags & 1)) {
+        if (status == OK && (!ctx || context(g, ctx)) && (flags & 1)) {
             uint32_t ring = (flags & 2) ? header[20] : 0;
-            int publish = owner && ctx == owner;
-            if (ring >= 64 || defer_fence(g, &e, out, ctx, ring, publish)) {
+            int publish = publish_fence && ctx == owner;
+            if (ring >= 64 || (!ctx && ring) || defer_fence(g, &e, out, ctx, ring, publish)) {
                 w32(out, OOM);
                 complete(g, &e, out, 24);
-                if (owner) g->scanout_dirty = 1;
-            } else if (owner) {
+                if (publish_fence) g->scanout_dirty = 1;
+            } else if (publish_fence) {
                 if (!publish) g->scanout_dirty = 1;
                 else if (!ring) g->scanout_dirty = 0;
             }
@@ -979,9 +1129,10 @@ static void drain_queue(HvVirtio *v, int qi) {
              * unfenced guest command must not wait for that internal fence.
              * Merge refreshes into one presentation fence after this batch. */
             complete(g, &e, out, size);
-            if (owner) g->scanout_dirty = 1;
+            if (publish_fence) g->scanout_dirty = 1;
         }
     }
+    return batch;
 }
 static Resource *mapped_at(HvVirtioGpu *g, uint64_t off, unsigned size) {
     if (!size || size > 8 || off > HV_GPU_HOSTMEM_SIZE - size)
@@ -1142,9 +1293,9 @@ void hv_virtio_gpu_set_wakeup(HvVirtioGpu *g, void (*wake)(void *), void *opaque
     g->wake = wake;
 }
 
-void hv_virtio_gpu_poll(HvVirtioGpu *g) {
+int hv_virtio_gpu_poll_batch(HvVirtioGpu *g, unsigned budget) {
     if (!g)
-        return;
+        return 0;
     /* All GL calls stay on the designated renderer owner. The guest
        doorbell only signals work, so EGL contexts never migrate. */
     g->backend.poll(g->backend.opaque);
@@ -1154,10 +1305,13 @@ void hv_virtio_gpu_poll(HvVirtioGpu *g) {
     }
     uint64_t previous_revision = g->scanout_revision;
     retire(g);
+    int more = 0;
     if (g->vio.status & 4)
         for (int qi = 1; qi >= 0; qi--)
-            if (g->vio.q[qi].enabled)
-                drain_queue(&g->vio, qi);
+            if (g->vio.q[qi].enabled) {
+                unsigned processed = drain_queue(&g->vio, qi, budget);
+                if (processed == budget && hv_virtq_has_available(&g->vio, qi)) more = 1;
+            }
     retire(g);
     /* A single readback covers all completed updates to the current scanout. */
     readback_scanout(g);
@@ -1171,6 +1325,10 @@ void hv_virtio_gpu_poll(HvVirtioGpu *g) {
             if (g->interrupt_pending & (1u << q)) hv_virtio_interrupt_queue(&g->vio, q);
         g->interrupt_pending = 0;
     }
+    return more;
+}
+void hv_virtio_gpu_poll(HvVirtioGpu *g) {
+    hv_virtio_gpu_poll_batch(g, QUEUE_BATCH);
 }
 void hv_virtio_gpu_destroy(HvVirtioGpu *g) {
     if (!g)
@@ -1209,17 +1367,25 @@ void hv_virtio_gpu_revisions(const HvVirtioGpu *g, uint64_t *scanout, uint64_t *
 
 void hv_virtio_gpu_get_stats(const HvVirtioGpu *g, HvVirtioGpuStats *stats) {
     unsigned contexts = 0;
-    for (unsigned i = 0; i < MAX_CTX; i++) contexts += g->contexts[i] != 0;
+    for (unsigned i = 0; i < MAX_CTX; i++) contexts += g->contexts[i].active != 0;
     *stats = (HvVirtioGpuStats){
         .control_requests = g->control_requests,
         .control_errors = g->control_errors,
         .submissions = g->submissions,
         .submitted_bytes = g->submitted_bytes,
         .readbacks = g->readbacks,
+        .context_failures = g->context_failures,
+        .context_recoveries = g->context_recoveries,
+        .deferred_attachments = g->deferred_attachments,
         .device_status = g->vio.status,
         .last_command = g->last_command,
         .last_failed_command = g->last_failed_command,
         .last_error = g->last_error,
+        .first_failed_command = g->first_failed_command,
+        .first_error = g->first_error,
+        .first_error_context = g->first_error_context,
+        .last_error_context = g->last_error_context,
+        .last_backend_error = g->last_backend_error,
         .pending_fences = g->pending_count,
         .active_contexts = contexts,
         .scanout = g->scanout,

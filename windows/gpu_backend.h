@@ -12,6 +12,9 @@ typedef void (*WinGpuFenceDone)(void *cookie, uint32_t context, uint32_t ring, u
 typedef struct {
     uint32_t id, version, size;
 } WinGpuCapset;
+/* ctx0's virgl fence interface has a 32-bit ID. Keep its tokens separate
+   from the 64-bit per-context fence IDs used by the desktop and Neptune. */
+#define WIN_GPU_LEGACY_TOKEN (UINT64_C(1) << 63)
 /* Renderer boundary. The device validates the VirtIO transport; Neptune
  * validates and executes the Direct3D wire protocol in its render worker. */
 typedef struct WinGpuBackend {

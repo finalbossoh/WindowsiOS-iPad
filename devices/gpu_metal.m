@@ -5,6 +5,9 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+#include <sched.h>
 #include <time.h>
 #include <unistd.h>
 #include <pthread/qos.h>
@@ -26,11 +29,14 @@ void hv_virtio_gpu_destroy_metal(HvVirtioGpu *gpu) {
 
 struct HvGpuWorker {
     HvMachine *machine;
+    HvPcie *pcie;
+    const char *frameworks;
     HvVirtioGpu *gpu;
     pthread_t thread;
     pthread_mutex_t mu;
     pthread_cond_t cv;
-    int notified, stopping;
+    int initialized, running, notified, stopping;
+    char error[256];
 };
 
 static void wake_renderer(void *opaque) {
@@ -44,10 +50,29 @@ static void wake_renderer(void *opaque) {
 static void *renderer_thread(void *opaque) {
     HvGpuWorker *worker = opaque;
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
-    int pending = 0;
+    @autoreleasepool {
+        WinGpuBackend backend = {0};
+        if (win_gpu_backend_open(&backend, worker->frameworks, worker->error, sizeof worker->error) == 0) {
+            worker->gpu = hv_virtio_gpu_create(worker->machine, worker->pcie, &backend);
+            if (worker->gpu) hv_virtio_gpu_set_wakeup(worker->gpu, wake_renderer, worker);
+            else {
+                backend.destroy(backend.opaque);
+                snprintf(worker->error, sizeof worker->error, "Could not attach VirtIO GPU");
+            }
+        }
+    }
+    pthread_mutex_lock(&worker->mu);
+    worker->initialized = 1;
+    pthread_cond_broadcast(&worker->cv);
+    while (worker->gpu && !worker->running && !worker->stopping)
+        pthread_cond_wait(&worker->cv, &worker->mu);
+    pthread_mutex_unlock(&worker->mu);
+    if (!worker->gpu) return NULL;
+
+    int pending = 0, queued = 0;
     for (;;) {
         pthread_mutex_lock(&worker->mu);
-        if (!worker->notified && !worker->stopping) {
+        if (!worker->notified && !worker->stopping && !queued) {
             /* Some fences complete without a callback until the next poll.
                Idle polling also catches entries published without a doorbell. */
             const struct timespec interval = {0, pending ? 500000 : 5000000};
@@ -59,9 +84,16 @@ static void *renderer_thread(void *opaque) {
         if (stop) break;
 
         hv_dev_lock(worker->machine);
-        hv_virtio_gpu_poll_metal(worker->gpu);
+        queued = 0;
+        @autoreleasepool {
+            if (hv_virtio_gpu_has_work(worker->gpu))
+                queued = hv_virtio_gpu_poll_batch(worker->gpu, 16);
+        }
         pending = hv_virtio_gpu_has_work(worker->gpu);
         hv_dev_unlock(worker->machine);
+        /* Do not hold every vCPU's device lock through a full graphics
+           command burst, and do not sleep between batches with ready work. */
+        if (queued) sched_yield();
     }
     hv_dev_lock(worker->machine);
     hv_virtio_gpu_destroy_metal(worker->gpu);
@@ -69,12 +101,15 @@ static void *renderer_thread(void *opaque) {
     return NULL;
 }
 
-HvGpuWorker *hv_virtio_gpu_start_worker(HvMachine *machine, HvVirtioGpu *gpu) {
-    if (!gpu) return NULL;
+HvGpuWorker *hv_virtio_gpu_create_worker(HvMachine *machine, HvPcie *pcie, const char *frameworks,
+                                        HvVirtioGpu **gpu, char *error, size_t error_size) {
+    *gpu = NULL;
+    if (error && error_size) snprintf(error, error_size, "Could not start the Metal renderer thread");
     HvGpuWorker *worker = calloc(1, sizeof *worker);
     if (!worker) return NULL;
     worker->machine = machine;
-    worker->gpu = gpu;
+    worker->pcie = pcie;
+    worker->frameworks = frameworks;
     if (pthread_mutex_init(&worker->mu, NULL) != 0) {
         free(worker);
         return NULL;
@@ -84,15 +119,30 @@ HvGpuWorker *hv_virtio_gpu_start_worker(HvMachine *machine, HvVirtioGpu *gpu) {
         free(worker);
         return NULL;
     }
-    hv_virtio_gpu_set_wakeup(gpu, wake_renderer, worker);
     if (pthread_create(&worker->thread, NULL, renderer_thread, worker) != 0) {
-        hv_virtio_gpu_set_wakeup(gpu, NULL, NULL);
         pthread_cond_destroy(&worker->cv);
         pthread_mutex_destroy(&worker->mu);
         free(worker);
         return NULL;
     }
+    pthread_mutex_lock(&worker->mu);
+    while (!worker->initialized) pthread_cond_wait(&worker->cv, &worker->mu);
+    *gpu = worker->gpu;
+    pthread_mutex_unlock(&worker->mu);
+    if (!*gpu) {
+        if (error && error_size && worker->error[0]) snprintf(error, error_size, "%s", worker->error);
+        hv_virtio_gpu_stop_worker(worker);
+        return NULL;
+    }
     return worker;
+}
+
+void hv_virtio_gpu_resume_worker(HvGpuWorker *worker) {
+    if (!worker) return;
+    pthread_mutex_lock(&worker->mu);
+    worker->running = 1;
+    pthread_cond_signal(&worker->cv);
+    pthread_mutex_unlock(&worker->mu);
 }
 
 void hv_virtio_gpu_stop_worker(HvGpuWorker *worker) {

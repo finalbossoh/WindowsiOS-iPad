@@ -85,6 +85,8 @@ typedef struct {
     uint64_t token;
     unsigned submitted, unrefs, resets, destroyed, released;
     unsigned readbacks, polls, texture_requests;
+    unsigned context_creates, context_attaches, desktop_submits, legacy_transfers;
+    int fail_next_context;
     int delayed, force_readback;
 } Fake;
 static Fake fake;
@@ -101,14 +103,22 @@ static void set_fence(void *p, WinGpuFenceDone cb, void *cookie) {
     f->cookie = cookie;
 }
 static int ctx_create(void *p, uint32_t ctx, uint32_t flags, const char *name, uint32_t n) {
-    (void)p;
-    assert(((ctx == 3 && flags == 7) || (ctx == 4 && flags == 2)) && n == 4 &&
-           !memcmp(name, "test", 4));
+    Fake *f = p;
+    if (ctx == 5 || (ctx == 7 && n != 4))
+        assert(flags == 2 && n == sizeof("winios-shadow") - 1 && !memcmp(name, "winios-shadow", n));
+    else
+        assert((((ctx == 3 || ctx == 6) && flags == 7) ||
+                ((ctx == 4 || ctx == 7) && flags == 2)) && n == 4 && !memcmp(name, "test", 4));
+    f->context_creates++;
+    if (f->fail_next_context) {
+        f->fail_next_context = 0;
+        return -22;
+    }
     return 0;
 }
 static void ctx_destroy(void *p, uint32_t ctx) {
     (void)p;
-    assert(ctx == 3 || ctx == 4);
+    assert(ctx >= 3 && ctx <= 7);
 }
 static int blob_create(void *p, uint32_t id, uint32_t ctx, uint32_t mem, uint32_t flags, uint64_t blob,
                        uint64_t size, const struct iovec *iov, uint32_t count) {
@@ -147,15 +157,20 @@ static void detach(void *p, uint32_t id) {
     (void)id;
 }
 static void ctx_resource(void *p, uint32_t ctx, uint32_t id, int attach_it) {
-    (void)p;
+    Fake *f = p;
     (void)id;
-    (void)attach_it;
-    assert(ctx == 3 || ctx == 4);
+    assert(ctx >= 3 && ctx <= 7);
+    if (attach_it) f->context_attaches++;
 }
 static int submit(void *p, uint32_t ctx, void *data, uint32_t n) {
     Fake *f = p;
-    assert(ctx == 3 && n == 8 && r32(data) == 0x12345678);
-    f->submitted++;
+    if (ctx == 5) {
+        assert(n == 56 && r32(data) == (17 | 13u << 16));
+        f->desktop_submits++;
+    } else {
+        assert(ctx == 3 && n == 8 && r32(data) == 0x12345678);
+        f->submitted++;
+    }
     return 0;
 }
 static int fence(void *p, uint32_t ctx, uint32_t ring, uint64_t token) {
@@ -180,9 +195,9 @@ static void unmap(void *p, uint32_t id) {
 }
 static int transfer(void *p, uint32_t id, uint32_t ctx, int read, uint32_t level, uint32_t stride,
                     uint32_t layer, WinGpuBox *box, uint64_t off) {
-    (void)p;
+    Fake *f = p;
     (void)id;
-    (void)ctx;
+    if (!ctx) f->legacy_transfers++;
     (void)read;
     (void)level;
     (void)stride;
@@ -288,6 +303,9 @@ static void send(HvVirtioGpu *g, unsigned qi, unsigned bytes, unsigned writable)
 }
 static void ok(HvVirtioGpu *g, unsigned bytes) {
     send(g, 0, bytes, 4096);
+    if (r32(reply()) != 0x1100)
+        fprintf(stderr, "GPU command 0x%x ctx %u arg %u returned 0x%x\n",
+                r32(request), r32(request + 16), r32(request + 24), r32(reply()));
     assert(r32(reply()) == 0x1100);
 }
 static void make_blob(HvVirtioGpu *g, unsigned id) {
@@ -814,9 +832,12 @@ int main(void) {
     /* Windows' GDI path uses a typed 3D resource and a VirGL shadow context. */
     begin(0x200, 4);
     w32(request + 24, 4);
-    w32(request + 28, 2);
+    w32(request + 28, 0); /* The original VirtIO CTX_CREATE defaults to VirGL. */
     memcpy(request + 32, "test", 4);
     ok(g, 96);
+    unsigned creates_before = fake.context_creates;
+    ok(g, 96);
+    assert(fake.context_creates == creates_before);
     begin(0x204, 0);
     w32(request + 24, 10);
     w32(request + 28, 2);
@@ -869,6 +890,69 @@ int main(void) {
     high->write(high->cookie, HV_GPU_HOSTMEM_SIZE - 8, UINT64_C(0x189abcdef1234567), 8);
     assert(high->read(high->cookie, HV_GPU_HOSTMEM_SIZE - 8, 8) == UINT64_C(0x189abcdef1234567));
     assert(high->read(high->cookie, HV_GPU_HOSTMEM_SIZE - 4, 8) == 0);
+
+    /* A WDDM device can open an allocation before submitting its shadow
+       context. Do not infer an API until the context or desktop copy arrives. */
+    unsigned attaches_before = fake.context_attaches;
+    begin(0x202, 5);
+    w32(request + 24, 10);
+    ok(g, 32);
+    assert(fake.context_attaches == attaches_before && fake.context_creates == creates_before);
+    begin(0x207, 5);
+    w32(request + 4, 1);
+    w32(request + 24, 56);
+    w32(request + 32, 17 | 13u << 16);
+    w32(request + 36, 10);
+    w32(request + 56, 10);
+    w32(request + 76, 8);
+    w32(request + 80, 8);
+    w32(request + 84, 1);
+    ok(g, 88);
+    assert(fake.context_creates == creates_before + 1 &&
+           fake.context_attaches == attaches_before + 1 && fake.desktop_submits == 1);
+
+    begin(0x202, 6);
+    w32(request + 24, 9);
+    ok(g, 32);
+    assert(fake.context_creates == creates_before + 1);
+    begin(0x200, 6);
+    w32(request + 24, 4);
+    w32(request + 28, 7);
+    memcpy(request + 32, "test", 4);
+    ok(g, 96);
+    assert(fake.context_creates == creates_before + 2 && fake.context_attaches == attaches_before + 2);
+
+    begin(0x200, 7);
+    w32(request + 24, 4);
+    w32(request + 28, 2);
+    memcpy(request + 32, "test", 4);
+    fake.fail_next_context = 1;
+    send(g, 0, 96, 4096);
+    assert(r32(reply()) == 0x1200);
+    begin(0x202, 7);
+    w32(request + 24, 10);
+    ok(g, 32);
+    assert(fake.context_creates == creates_before + 4);
+    hv_virtio_gpu_get_stats(g, &gpu_stats);
+    assert(gpu_stats.context_failures == 1 && gpu_stats.context_recoveries == 2 &&
+           gpu_stats.deferred_attachments == 2 && gpu_stats.last_backend_error == -22);
+
+    begin(0x205, 0);
+    w32(request + 4, 1);
+    w32(request + 36, 64);
+    w32(request + 40, 64);
+    w32(request + 44, 1);
+    w32(request + 56, 10);
+    fake.delayed = 1;
+    before = used(0);
+    send(g, 0, 72, 4096);
+    assert(used(0) == before && fake.legacy_transfers == 1 && !fake.ctx &&
+           (fake.token & WIN_GPU_LEGACY_TOKEN));
+    fake.done(fake.cookie, fake.ctx, fake.ring, fake.token);
+    fake.delayed = 0;
+    poll_device(g);
+    assert(used(0) == before + 1 && r32(reply()) == 0x1100);
+
     begin(0x207, 99);
     w32(request + 24, 8);
     send(g, 0, 40, 4096);

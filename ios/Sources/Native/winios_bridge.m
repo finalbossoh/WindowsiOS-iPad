@@ -35,6 +35,7 @@ static BOOL regularFileAtPath(NSString *path, unsigned long long minBytes) {
 @interface WinIOSBridge () {
     atomic_bool _vmRunning;
     BOOL _starting;
+    BOOL _stopQueued;
     BOOL _unpacking;
     BOOL _reportedMissingBootFiles;
     double _unpackProgress;
@@ -476,7 +477,7 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
 
 - (void)prepareAndStartWithLayer:(nullable CAMetalLayer *)layer {
     if (layer) _pendingLayer = layer;
-    if (_vmRunning || _starting || _unpacking || _externalStorage.busy || _externalStorage.diskInUse) return;
+    if (_vmRunning || _starting || _stopQueued || _unpacking || _externalStorage.busy || _externalStorage.diskInUse) return;
 
     NSString *dir = [self machineDirectory];
     if (![self checkBootFilesInDirectory:dir]) return;
@@ -533,7 +534,7 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
 }
 
 - (void)startConfiguredVMInDirectory:(NSString *)dir {
-    if (_vmRunning || _starting || _externalStorage.busy || _externalStorage.diskInUse) return;
+    if (_vmRunning || _starting || _stopQueued || _externalStorage.busy || _externalStorage.diskInUse) return;
     [self configureAudioSessionAndMicPermission];
 
     WinIosDualMapping jit = winios_jit_mapping();
@@ -679,6 +680,9 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     if (hv_winvm_uses_storage_ram())
         ramSource = hv_winvm_physical_ram_bytes() ? @"hybrid RAM + storage" : @"storage-backed RAM";
     NSString *graphics = hv_winvm_metal_gpu_ready() ? @"VirtIO GPU / DXMT" : @"Metal framebuffer";
+    char graphicsError[256] = {0};
+    if (hv_winvm_metal_gpu_error(graphicsError, sizeof graphicsError))
+        graphics = [NSString stringWithFormat:@"Basic graphics (%s)", graphicsError];
     [[UIApplication sharedApplication] setIdleTimerDisabled:YES];
 
     hv_winvm_start(1, vm_exit_trampoline);
@@ -769,14 +773,21 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
                 @"gpu_device_status: 0x%02x\ngpu_control_requests: %llu\n"
                 @"gpu_last_command: 0x%04x\ngpu_pending_fences: %u\n"
                 @"gpu_3d_submissions: %llu\ngpu_3d_submitted_bytes: %llu\ngpu_active_contexts: %u\n"
+                @"gpu_context_failures: %llu\ngpu_context_recoveries: %llu\ngpu_deferred_attachments: %llu\n"
                 @"gpu_readback_frames: %llu\ngpu_native_texture: %d\ngpu_renderer_worker: %d\n"
                 @"gpu_control_errors: %llu\ngpu_last_failed_command: 0x%04x\ngpu_last_error: 0x%04x\n"
+                @"gpu_first_failed_command: 0x%04x\ngpu_first_error: 0x%04x\ngpu_first_error_context: %u\n"
+                @"gpu_last_error_context: %u\ngpu_last_backend_error: %d\n"
                 @"gpu_scanout: %u\ngpu_scanout_ready: %d\ngpu_scanout_revision: %llu\n"
                 @"gpu_guest_driver_ready: %@\n",
                 gpu.device_status, (unsigned long long)gpu.control_requests, gpu.last_command, gpu.pending_fences,
                 (unsigned long long)gpu.submissions, (unsigned long long)gpu.submitted_bytes, gpu.active_contexts,
+                (unsigned long long)gpu.context_failures, (unsigned long long)gpu.context_recoveries,
+                (unsigned long long)gpu.deferred_attachments,
                 (unsigned long long)gpu.readbacks, gpu.native_texture, gpu.dedicated_worker,
                 (unsigned long long)gpu.control_errors, gpu.last_failed_command, gpu.last_error,
+                gpu.first_failed_command, gpu.first_error, gpu.first_error_context,
+                gpu.last_error_context, gpu.last_backend_error,
                 gpu.scanout, gpu.scanout_ready, (unsigned long long)gpu.scanout_revision,
                 driverReady ? @"true" : @"false"];
         } else if (sampled < 0) {
@@ -784,12 +795,15 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         } else {
             atomic_store(&_guestGPUDriverReady, false);
             atomic_store(&_guestGPUSubmissions, 0);
+            char graphicsError[256] = {0};
+            if (hv_winvm_metal_gpu_error(graphicsError, sizeof graphicsError))
+                gpuSnapshot = [NSString stringWithFormat:@"gpu_backend_init_error: %s\n", graphicsError];
         }
         hv_winvm_usb_stats(&kbdReady, &tabReady, &usbDelivered);
-        hv_winvm_engine_stats(&jitUsedBytes, &jitCapBytes, &jitFullFlushes, &wfiTicks,
-                              &jitResets, &jitReused);
+        int engineSampled = hv_winvm_engine_stats(&jitUsedBytes, &jitCapBytes, &jitFullFlushes, &wfiTicks,
+                                                   &jitResets, &jitReused);
         uint64_t nowMach = mach_absolute_time();
-        if (_lastMachTicks > 0 && nowMach > _lastMachTicks && wfiTicks >= _lastWfiTicks && _configuredCPUs > 0) {
+        if (engineSampled && _lastMachTicks > 0 && nowMach > _lastMachTicks && wfiTicks >= _lastWfiTicks && _configuredCPUs > 0) {
             double pct = 100.0 * (double)(wfiTicks - _lastWfiTicks) /
                          ((double)(nowMach - _lastMachTicks) * (double)_configuredCPUs);
             if (pct < 0.0) pct = 0.0;
@@ -797,8 +811,10 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
             wfiIdlePct = pct;
             _lastWfiIdlePct = pct;
         }
-        _lastMachTicks = nowMach;
-        _lastWfiTicks = wfiTicks;
+        if (engineSampled) {
+            _lastMachTicks = nowMach;
+            _lastWfiTicks = wfiTicks;
+        }
     }
 
     os_unfair_lock_lock(&_metricsLock);
@@ -949,8 +965,16 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
 }
 
 - (void)stopVM {
-    if (!_vmRunning) return;
-    hv_winvm_stop();
+    if (!_vmRunning || _stopQueued) return;
+    _stopQueued = YES;
+    [self reportBootStatus:@"Stopping Windows…"];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        hv_winvm_stop();
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->_stopQueued = NO;
+            [self notifyChanged];
+        });
+    });
 }
 
 - (BOOL)useSafariForGuestLinks {

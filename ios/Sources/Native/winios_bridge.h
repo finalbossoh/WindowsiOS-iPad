@@ -43,6 +43,7 @@ typedef NS_ENUM(NSInteger, WinIOSGuestMemoryMode) {
 @property (nonatomic, assign) NSInteger guestMemoryMB;
 @property (nonatomic, assign) BOOL direct3DEnabled;
 @property (nonatomic, readonly) BOOL direct3DRuntimeInstalled;
+@property (nonatomic, readonly) BOOL guestGPUDriverReady;
 @property (nonatomic, copy, nullable) WinIOSStateCallback onStateChanged;
 
 - (nullable NSString *)takeGuestOpenURL;

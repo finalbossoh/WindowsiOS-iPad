@@ -109,6 +109,7 @@ jobs:
           test "$(xcrun lipo -archs "$app/WindowsiOS")" = arm64
           test -s "$app/Frameworks/dxmt-native.framework/dxmt-native"
           test -s "$app/default.metallib"
+          test -s "$app/WindowsiOS-Tools.img"
           stage="$(mktemp -d "$RUNNER_TEMP/winios-ipa.XXXXXX")"
           mkdir -p "$stage/Payload" dist
           ditto "$app" "$stage/Payload/WindowsiOS.app"

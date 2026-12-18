@@ -2135,14 +2135,23 @@ static __thread struct {
 static int chunk_take(HvMachine *m, uint32_t hot, uint32_t cold, uint32_t **hot_at, uint32_t **cold_at) {
     uint64_t gen = __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST);
     if (chunk.m != m || chunk.gen != gen || !chunk.hot || (size_t)(chunk.cold - chunk.hot) < (size_t)hot + cold) {
-        size_t want = JIT_CHUNK_WORDS;
-        if (want > m->jit.capacity) want = m->jit.capacity;
-        if (want < (size_t)hot + cold) want = (size_t)hot + cold;
-        uint32_t *p = hv_jit_reserve(&m->jit, want);
-        if (!p) {
-            chunk.hot = NULL;
-            return -1;
-        }
+        /* Use the final aligned fragment when there is less than a full
+           chunk left. A competing CPU may reserve space in the meantime. */
+        size_t cap = m->jit.limit && m->jit.limit < m->jit.capacity ? m->jit.limit : m->jit.capacity;
+        size_t need = ((size_t)hot + cold + 1) & ~(size_t)1;
+        uint32_t *p = NULL;
+        size_t want;
+        do {
+            size_t used = __atomic_load_n(&m->jit.used, __ATOMIC_RELAXED);
+            size_t left = used < cap ? (cap - used) & ~(size_t)1 : 0;
+            if (left < need) {
+                chunk.hot = NULL;
+                return -1;
+            }
+            want = JIT_CHUNK_WORDS > need ? JIT_CHUNK_WORDS : need;
+            if (want > left) want = left;
+            p = hv_jit_reserve(&m->jit, want);
+        } while (!p);
         chunk.m = m, chunk.gen = gen, chunk.hot = p, chunk.cold = p + ((want + 1) & ~(size_t)1);
     }
     *hot_at = chunk.hot;

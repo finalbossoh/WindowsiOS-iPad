@@ -172,6 +172,7 @@ static uint16_t handle_identify(HvNvme *nv, const NvmeCmd *cmd) {
         buf[25] = 0;                  /* NLBAF = 0 (1 format) */
         buf[26] = 0;                  /* FLBAS = format 0 */
         buf[33] = 0x08;               /* DLFEAT: read bytes from deallocated blocks are 0 */
+        buf[99] = nv->disk->readonly ? 1 : 0;  /* NSATTR: namespace write protected */
         /* LBAF 0 at byte 128: MS=0, LBADS=9 (2^9 = 512 bytes), RP=0 */
         buf[130] = 9;
     } else if (cns == 0x01) { /* Identify Controller */
@@ -211,7 +212,8 @@ static uint16_t handle_identify(HvNvme *nv, const NvmeCmd *cmd) {
         memcpy(buf + 516, &nn, 4);    /* NN = 1 namespace */
         uint16_t oncs = 0x000c;       /* Dataset Management (bit 2) + Write Zeroes (bit 3) */
         memcpy(buf + 520, &oncs, 2);
-        buf[525] = 1;                 /* VWC: Volatile Write Cache present */
+        buf[525] = nv->disk->readonly ? 0 : 1;  /* VWC */
+        buf[531] = nv->disk->readonly ? 5 : 0;  /* NWPC: write protect and permanent state */
         {
             char nqn[96];
             snprintf(nqn, sizeof nqn, "nqn.2026-11.ios.windows:nvme:%s", nv->serial[0] ? nv->serial : "win11ios01");
@@ -348,9 +350,10 @@ static void process_admin_cmd(HvNvme *nv, HvNvmeSq *sq, const NvmeCmd *cmd) {
         case 0x01: nv->arb_feat = cmd->cdw11; break;
         case 0x02: nv->pm_feat = cmd->cdw11; break;
         case 0x04: nv->temp_thresh = cmd->cdw11; break;
-        case 0x06: nv->vwc_feat = cmd->cdw11 & 1; break;
+        case 0x06: nv->vwc_feat = nv->disk->readonly ? 0 : cmd->cdw11 & 1; break;
         case 0x07: dw0 = nv->num_queues_feat; break; /* Number of Queues (0-based): 15 SQs | 15 CQs */
         case 0x08: case 0x09: case 0x0b: case 0x0c: break;
+        case 0x84: status = nv->disk->readonly ? 0x010e : 0x0002; break; /* Feature Not Changeable */
         default: status = 0x0002; break;
         }
         break;
@@ -364,6 +367,10 @@ static void process_admin_cmd(HvNvme *nv, HvNvmeSq *sq, const NvmeCmd *cmd) {
         case 0x06: dw0 = nv->vwc_feat; break;
         case 0x07: dw0 = nv->num_queues_feat; break;
         case 0x08: case 0x09: case 0x0b: case 0x0c: dw0 = 0; break;
+        case 0x84:
+            if (nv->disk->readonly) dw0 = 3; /* Permanently write protected */
+            else status = 0x0002;
+            break;
         default: status = 0x0002; break;
         }
         break;
@@ -476,6 +483,10 @@ static void process_io_cmd(HvNvme *nv, HvNvmeSq *sq, uint16_t sqid, const NvmeCm
             status = 0x0080; /* LBA Out of Range */
             break;
         }
+        if (nv->disk->readonly && cmd->opc != 0x02) {
+            status = 0x0020; /* Namespace Is Write Protected */
+            break;
+        }
         uint64_t off = slba * 512u;
         if (cmd->opc == 0x08) {
             static const uint8_t zero[64u << 10];
@@ -502,7 +513,7 @@ static void process_io_cmd(HvNvme *nv, HvNvmeSq *sq, uint16_t sqid, const NvmeCm
         break;
     }
     case 0x09: /* Dataset Management (TRIM / Deallocate) */
-        status = 0;
+        status = nv->disk->readonly && (cmd->cdw11 & 4) ? 0x0020 : 0;
         break;
     default:
         status = 0x0001; /* Invalid Command Opcode */
@@ -654,16 +665,20 @@ static void nvme_bar_write(HvPciDev *d, int bar, uint64_t off, uint64_t val, uns
 
 HvNvme *hv_nvme_create(HvMachine *m, HvPcie *bus, HvDisk *disk, const char *serial) {
     HvNvme *nv = calloc(1, sizeof *nv);
+    if (!nv) return NULL;
     nv->m = m;
     nv->disk = disk;
     if (serial) snprintf(nv->serial, sizeof nv->serial, "%s", serial);
-    pthread_mutex_init(&nv->mu, NULL);
+    if (pthread_mutex_init(&nv->mu, NULL) != 0) {
+        free(nv);
+        return NULL;
+    }
 
     /* CAP: MQES=1023, CQR=1, TO=20, DSTRD=0, CSS=1 (NVM), MPSMIN=0 (4KB), MPSMAX=4 (64KB) */
     nv->cap = 1023ull | (1ull << 16) | (20ull << 24) | (1ull << 37) | (0ull << 48) | (4ull << 52);
     nv->vs = 0x00010400u; /* NVMe 1.4.0 */
     nv->temp_thresh = 358; /* 85 C */
-    nv->vwc_feat = 1;
+    nv->vwc_feat = !disk->readonly;
     nv->num_queues_feat = (15u << 16) | 15u; /* 16 I/O SQs & 16 I/O CQs (0-based) */
 
     hv_pci_init(&nv->pci, 0x1b36, 0x0010, 0x01080202u, 0x1af4, 0x1100);
@@ -674,6 +689,17 @@ HvNvme *hv_nvme_create(HvMachine *m, HvPcie *bus, HvDisk *disk, const char *seri
     nv->pci.opaque = nv;
     nv->pci.bar_read = nvme_bar_read;
     nv->pci.bar_write = nvme_bar_write;
-    hv_pcie_attach(bus, &nv->pci);
+    if (hv_pcie_attach(bus, &nv->pci) < 0) {
+        hv_nvme_destroy(nv);
+        return NULL;
+    }
     return nv;
+}
+
+void hv_nvme_destroy(HvNvme *nv) {
+    if (!nv) return;
+    if (nv->pci.bus) nv->pci.bus->dev[nv->pci.slot] = NULL;
+    free(nv->io_buf);
+    pthread_mutex_destroy(&nv->mu);
+    free(nv);
 }

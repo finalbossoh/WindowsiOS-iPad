@@ -5,6 +5,7 @@ import UIKit
 struct SessionView: View {
     @ObservedObject var vm: VMViewModel
     @AppStorage("winios.nativeDisplayResolution") private var nativeDisplayResolution = false
+    @State private var showRecoveryHelp = false
     private let uiHaptic = UIImpactFeedbackGenerator(style: .light)
     private var hardwareInputEnabled: Bool { vm.isVMRunning && vm.activeSafariURL == nil }
 
@@ -82,6 +83,12 @@ struct SessionView: View {
         }
         .task(id: vm.isVMRunning) {
             await vm.waitForFirstFrame()
+        }
+        .alert("Windows recovery tools", isPresented: $showRecoveryHelp) {
+            Button("Open Task Manager", action: openTaskManager)
+            Button("Close", role: .cancel) {}
+        } message: {
+            Text("In Task Manager select Run new task, then Browse to the WINIOSHELP drive. Run Install-GPU.cmd with administrative privileges to install the 3D driver. Restart Windows. If the taskbar is missing, run Recover-Desktop.cmd. If you cannot sign in, use Install-GPU-Offline.cmd from Windows Recovery Environment (see README.txt on WINIOSHELP).")
         }
         .ignoresSafeArea()
         .statusBarHidden(true)
@@ -550,7 +557,21 @@ struct SessionView: View {
                 }
 
                 Menu {
+                    if vm.direct3DEnabled {
+                        Text(vm.guestGPUDriverReady ? "3D driver active" : "3D driver pending")
+                    }
                     Button("Windows Task Manager", systemImage: "waveform.path.ecg", action: openTaskManager)
+                    Button("Open Windows drives", systemImage: "externaldrive") {
+                        WinIOSBridge.shared.sendKeyCombo(withModifiers: [NSNumber(value: 0xe3)], key: 0x08)
+                    }
+                    Button("Reset Windows graphics", systemImage: "arrow.clockwise") {
+                        WinIOSBridge.shared.sendKeyCombo(withModifiers: [
+                            NSNumber(value: 0xe3), NSNumber(value: 0xe0), NSNumber(value: 0xe1)
+                        ], key: 0x05)
+                    }
+                    Button("Recovery tools", systemImage: "wrench.and.screwdriver") {
+                        showRecoveryHelp = true
+                    }
                     Button("Windows Security Screen", systemImage: "lock.shield") {
                         WinIOSBridge.shared.sendKeyCombo(withModifiers: [NSNumber(value: 0xe0), NSNumber(value: 0xe2)], key: 0x4c)
                     }
@@ -753,6 +774,12 @@ struct SessionView: View {
         let minimum = Double(WinIOSBridge.minimumGuestMemoryMB)
         let maximum = Double(WinIOSBridge.maximumGuestMemoryMB)
         return VStack(spacing: 8) {
+            Button("Fast desktop settings", systemImage: "bolt") {
+                vm.guestCPUCount = min(4, WinIOSBridge.maximumGuestCPUCount)
+                vm.guestMemoryMB = 4096
+                vm.guestMemoryMode = .automatic
+            }
+            .font(.footnote)
             Stepper(value: $vm.guestCPUCount, in: 2...WinIOSBridge.maximumGuestCPUCount) {
                 Text("Guest CPU · \(vm.guestCPUCount) vCPUs")
                     .font(.footnote.monospacedDigit())

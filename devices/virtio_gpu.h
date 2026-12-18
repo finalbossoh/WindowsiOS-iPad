@@ -30,8 +30,9 @@ int hv_virtio_gpu_frame_blit(HvVirtioGpu *, const WinRamfb *, void *, size_t, si
  * frame identity forces a full upload. Call under the device lock. */
 int hv_virtio_gpu_frame_update(HvVirtioGpu *, const WinRamfb *, uint64_t previous_frame,
                                uint64_t previous_revision, void *, size_t, size_t);
-/* Borrowed until scanout changes or destruction; retain before unlocking. */
-void *hv_virtio_gpu_metal_texture(HvVirtioGpu *, const WinRamfb *);
+/* The visible rectangle is in pixels of the borrowed full-surface texture.
+ * Retain the texture before releasing the device lock. */
+void *hv_virtio_gpu_metal_texture(HvVirtioGpu *, const WinRamfb *, WinFrameRect *visible);
 uint64_t hv_virtio_gpu_cursor_image_revision(const HvVirtioGpu *);
 /* BGRA 64x64 cursor, and x/y/hot_x/hot_y in guest pixels. Pass NULL to omit pixels. */
 int hv_virtio_gpu_cursor(HvVirtioGpu *, void *, size_t, int32_t position[4]);

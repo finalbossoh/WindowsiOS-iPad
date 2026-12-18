@@ -160,6 +160,10 @@ int hv_winvirt_create(HvWinVirt *b, HvMachine *m, HvCpu *cpu, int ncpus, uint64_
     b->dtb = hv_fdt_build_virt(b->ncpus, WINVIRT_RAM_PA, ram_size, &b->dtb_size);
     if (!b->dtb || b->dtb_size > ram_size) return -1;
 
+    /* The main RAM is first in the physical lookup table. Every Windows page
+       walk, disk DMA and TLB refill uses it far more often than firmware. */
+    if (hv_machine_add_ram(m, WINVIRT_RAM_PA, ram_size, b->ram, 0) != 0) return -1;
+
     /* 3. Flash banks: pflash0 (64 MB read-only UEFI code HvRam) & pflash1 (64 MB persistent CFI01 NVRAM) */
     b->flash0 = hv_pflash_create(m, WINVIRT_FLASH0_PA, code_fd_path, 1);
     if (!b->flash0) {
@@ -171,9 +175,6 @@ int hv_winvirt_create(HvWinVirt *b, HvMachine *m, HvCpu *cpu, int ncpus, uint64_
         fprintf(stderr, "winvm: failed to open UEFI NVRAM %s\n", vars_fd_path ? vars_fd_path : "(null)");
         return -1;
     }
-
-    /* 4. Register Guest RAM at 0x40000000 */
-    if (hv_machine_add_ram(m, WINVIRT_RAM_PA, ram_size, b->ram, 0) != 0) return -1;
 
     /* 5. Interrupt controller: GICv3 + GICv3 ITS (LPI MSI-X for NVMe, xHCI, VirtIO) */
     b->gic = hv_gicv3_create(m, WINVIRT_GIC_DIST_PA, WINVIRT_GIC_REDIST_PA);
@@ -210,6 +211,7 @@ int hv_winvirt_create(HvWinVirt *b, HvMachine *m, HvCpu *cpu, int ncpus, uint64_
     b->usb = hv_xhci_create(m, b->pcie);
     b->hda = hv_hda_create(m, b->pcie);
     if (disk1) b->nvme1 = hv_nvme_create(m, b->pcie, disk1, disk1->readonly ? "WIN11INST" : "WIN11GAMES");
+    if ((disk0 && !b->nvme0) || (disk1 && !b->nvme1)) return -1;
     (void)enable_sound;
 
     m->tick = tick;

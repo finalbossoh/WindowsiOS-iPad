@@ -2,7 +2,7 @@
 """Stage the iOS DirectX runtime and signed ARM64X guest driver from pinned releases.
 
 No Windows driver is installed on the build computer. The driver is placed on a
-small guest ISO; the existing Windows installer/system disk is never modified.
+guest ISO and a bundled read-only NVMe recovery disk.
 """
 from pathlib import Path, PurePosixPath
 import argparse
@@ -10,8 +10,10 @@ import hashlib
 import io
 import json
 import plistlib
+import shutil
 import stat
 import struct
+import tempfile
 import urllib.request
 import zipfile
 
@@ -23,6 +25,7 @@ DRIVER_SHA = '723131a1d0a8b7f01037b7efe3b6ac7b90f034734460885fba0edd7d8c75425f'
 FRAMEWORKS = ['virglrenderer.1', 'epoxy.0', 'vulkan.1', 'dxmt-native', 'EGL', 'GLESv2']
 OUT = ROOT / 'ios/deps/windows-directx'
 ISO = ROOT / 'build/windows-directx/WindowsiOS-DirectX-ARM64.iso'
+TOOLS_DISK = OUT / 'WindowsiOS-Tools.img'
 LEGAL = OUT / 'legal'
 LICENSES = {
     'virglrenderer': 'https://raw.githubusercontent.com/utmapp/virglrenderer/dd0652b13e589c4c124ea79123a3adcd85173f4f/COPYING',
@@ -62,6 +65,49 @@ def safe_member(info):
         raise RuntimeError('Unsafe archive member: ' + info.filename)
     return p
 
+def write_tools_disk(contents):
+    from pyfatfs.PyFat import PyFat
+    from pyfatfs.PyFatFS import PyFatFS
+
+    sector_size = 512
+    first_sector = 2048
+    volume_size = 32 * 1024 * 1024
+    with tempfile.TemporaryDirectory(dir=OUT) as work:
+        volume = Path(work) / 'tools.fat'
+        volume.touch()
+        fat = PyFat()
+        fat.mkfs(str(volume), fat_type=PyFat.FAT_TYPE_FAT16, size=volume_size,
+                 sector_size=sector_size, label='WINIOSHELP', volume_id=0x57494f53)
+        fat.close()
+        with PyFatFS(str(volume)) as fs:
+            for path, data in sorted(contents.items(), key=lambda entry: str(entry[0])):
+                if path.parent != PurePosixPath('/'):
+                    fs.makedirs(str(path.parent), recreate=True)
+                fs.writebytes(str(path), data)
+        with volume.open('r+b') as file:
+            file.seek(28)  # FAT BPB_HiddSec: sectors preceding this partition.
+            file.write(struct.pack('<I', first_sector))
+
+        prefix = bytearray(first_sector * sector_size)
+        struct.pack_into('<I', prefix, 440, 0x57494f53)  # Unique MBR disk signature.
+        struct.pack_into('<B3sB3sII', prefix, 446, 0, b'\xfe\xff\xff', 0x0e,
+                         b'\xfe\xff\xff', first_sector, volume_size // sector_size)
+        prefix[510:512] = b'\x55\xaa'
+        part = Path(work) / 'tools.img'
+        with part.open('wb') as disk, volume.open('rb') as source:
+            disk.write(prefix)
+            shutil.copyfileobj(source, disk)
+        # Verify long filenames and the original signed package bytes on the
+        # partition that will be mounted by Windows.
+        with PyFatFS(str(part), offset=len(prefix), read_only=True) as fs:
+            for path, data in contents.items():
+                if fs.readbytes(str(path)) != data:
+                    raise RuntimeError('Invalid recovery disk file: ' + str(path))
+        part.replace(TOOLS_DISK)
+
+def batch_file(text):
+    return text.replace('\n', '\r\n').encode('ascii')
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--ipa', help='Use an already downloaded, checksum-matching UTM IPA')
@@ -71,6 +117,7 @@ def main():
     probe = Path(args.probe) if args.probe else ROOT / 'build/windows-directx/Verify-DirectX.exe'
     probe_sha = digest(probe) if probe.exists() else None
     recipe_sha = hashlib.sha256(Path(__file__).read_bytes() +
+        (ROOT / 'ios/scripts/windows_directx_requirements.txt').read_bytes() +
         (ROOT / 'tools/windows_directx_smoke.c').read_bytes() +
         (ROOT / 'LICENSE').read_bytes()).hexdigest()
     manifest = OUT / 'manifest.json'
@@ -158,6 +205,57 @@ if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3010) { throw "Driver installatio
 Write-Host 'Restart Windows, then run dxdiag and check the Display tab.'
 '''
     contents[PurePosixPath('/Install-DirectX.ps1')] = install.encode('utf-8-sig')
+    contents[PurePosixPath('/Install-GPU.cmd')] = batch_file(r'''@echo off
+setlocal
+"%SystemRoot%\System32\fltmc.exe" >nul 2>&1
+if errorlevel 1 (
+    echo Open this file as Administrator, or use Run new task in Task Manager
+    echo with the administrative privileges option selected.
+    pause
+    exit /b 1
+)
+"%SystemRoot%\System32\pnputil.exe" /add-driver "%~dp0Driver\*.inf" /subdirs /install
+set "result=%errorlevel%"
+if "%result%"=="0" goto installed
+if "%result%"=="3010" goto installed
+echo Driver installation failed with code %result%.
+pause
+exit /b %result%
+:installed
+echo Restart Windows, then check the Display tab in dxdiag.
+pause
+''')
+    contents[PurePosixPath('/Recover-Desktop.cmd')] = batch_file(r'''@echo off
+echo Restart Windows Explorer and its taskbar in this Windows session.
+echo Finish any active file copies in Explorer before continuing.
+choice /C YN /N /M "Restart Explorer now? [Y/N] "
+if not "%errorlevel%"=="1" exit /b
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "$session=(Get-Process -Id $PID).SessionId; Get-Process explorer -ErrorAction SilentlyContinue | Where-Object {$_.SessionId -eq $session} | Stop-Process -Force; Start-Process (Join-Path $env:SystemRoot 'explorer.exe')"
+pause
+''')
+    contents[PurePosixPath('/Install-GPU-Offline.cmd')] = batch_file(r'''@echo off
+setlocal
+reg.exe query HKLM\SYSTEM\CurrentControlSet\Control\MiniNT >nul 2>&1
+if errorlevel 1 (
+    echo Run this from the Windows Recovery Environment command prompt.
+    exit /b 1
+)
+set "target=%~1"
+if not "%target:~1,1%"==":" goto usage
+if not "%target:~2%"=="" goto usage
+if /i "%target%"=="%SystemDrive%" goto usage
+if not exist "%target%\Windows\System32\config\SYSTEM" goto usage
+echo Add the signed GPU driver to the offline Windows installation on %target%
+set "answer="
+set /p "answer=Continue? [Y/N] "
+if /i not "%answer%"=="Y" exit /b
+dism.exe /Image:%target%\ /Add-Driver /Driver:"%~dp0Driver" /Recurse
+exit /b %errorlevel%
+:usage
+echo Usage: Install-GPU-Offline.cmd D:
+echo Replace D: with the drive containing your offline Windows installation.
+exit /b 1
+''')
     contents[PurePosixPath('/Verify-DirectX.c')] = (ROOT / 'tools/windows_directx_smoke.c').read_bytes()
     contents[PurePosixPath('/LICENSE-WindowsiOS.txt')] = (ROOT / 'LICENSE').read_bytes()
     if probe.exists():
@@ -165,10 +263,16 @@ Write-Host 'Restart Windows, then run dxdiag and check the Display tab.'
     contents[PurePosixPath('/README.txt')] = (
         'WindowsiOS Direct3D 11 (experimental)\r\n'
         'Enable Direct3D 11 in WindowsiOS before starting Windows 11 ARM64.\r\n'
-        'Open an Administrator Command Prompt on this CD and run:\r\n'
+        'Open the WINIOSHELP drive or this CD. Run Install-GPU.cmd as Administrator.\r\n'
+        'Alternatively, open an Administrator Command Prompt in the root and run:\r\n'
         '  pnputil /add-driver Driver\\*.inf /subdirs /install\r\n'
         'Restart Windows. In dxdiag, confirm the VirtIO 3D adapter and Direct3D acceleration.\r\n'
-        'Run Verify-DirectX.exe from this CD (when included) to test a GPU shader and pixel readback.\r\n'
+        'Run Verify-DirectX.exe when included to test a GPU shader and pixel readback.\r\n'
+        'If the desktop or taskbar is missing, open Task Manager (Ctrl+Shift+Esc),\r\n'
+        'choose Run new task, browse to WINIOSHELP, and open Recover-Desktop.cmd.\r\n'
+        'If Windows cannot sign in, start the Windows Recovery Environment Command Prompt.\r\n'
+        'Use diskpart, list volume, exit to locate WINIOSHELP and the Windows installation.\r\n'
+        'From WINIOSHELP run Install-GPU-Offline.cmd with the Windows drive letter as its argument.\r\n'
         'If the older display-only VirtIO driver is installed, uninstall it first.\r\n'
         'The ARM64X package supports native ARM64 and emulated x64 applications.\r\n'
         'This installer does not change Secure Boot or test-signing settings.\r\n'
@@ -201,6 +305,8 @@ Write-Host 'Restart Windows, then run dxdiag and check the Display tab.'
         for stream in streams:
             stream.close()
     tracked.append(ISO)
+    write_tools_disk(contents)
+    tracked.append(TOOLS_DISK)
     notice = LEGAL / 'Windows-DirectX-NOTICES.txt'
     notice.write_text(
         'WindowsiOS uses the following unmodified iOS runtimes from UTM v5.0.9-2:\n'
@@ -219,6 +325,7 @@ Write-Host 'Restart Windows, then run dxdiag and check the Display tab.'
         'files': {p.relative_to(ROOT).as_posix(): digest(p) for p in sorted(tracked)}}, indent=2), encoding='utf8')
     print('Verified DirectX runtime: ' + str(OUT))
     print('Signed ARM64X driver ISO: ' + str(ISO))
+    print('Windows desktop recovery disk: ' + str(TOOLS_DISK))
 
 if __name__ == '__main__':
     main()

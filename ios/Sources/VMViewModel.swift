@@ -87,6 +87,7 @@ final class VMViewModel: ObservableObject {
         didSet { WinIOSBridge.shared.direct3DEnabled = direct3DEnabled }
     }
     let direct3DRuntimeInstalled = WinIOSBridge.shared.direct3DRuntimeInstalled
+    @Published private(set) var guestGPUDriverReady = false
 
     @Published var usbKeyboardReady: Bool = false
     @Published var usbTabletReady: Bool = false
@@ -272,6 +273,7 @@ final class VMViewModel: ObservableObject {
         presentedFrames = b.presentedFrames
         availableMemoryMB = b.availableMemoryMB
         runningGuestMemoryMB = b.runningGuestMemoryMB
+        guestGPUDriverReady = b.guestGPUDriverReady
         usbKeyboardReady = b.usbKeyboardReady
         usbTabletReady = b.usbTabletReady
         usbEventsDelivered = b.usbEventsDelivered

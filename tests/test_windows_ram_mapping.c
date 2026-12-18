@@ -22,6 +22,7 @@ static int mode;
 static unsigned whole_calls, reserve_calls, chunk_calls, release_calls;
 static void *reservation;
 static size_t reservation_size;
+static size_t expected_prefix;
 
 static void *fault_mmap(void *at, size_t bytes, int prot, int flags, int fd, off_t offset) {
     if (fd >= 0 && !(flags & MAP_FIXED)) {
@@ -41,7 +42,7 @@ static void *fault_mmap(void *at, size_t bytes, int prot, int flags, int fd, off
     if (fd >= 0 && (flags & MAP_FIXED)) {
         chunk_calls++;
         assert(reservation && (uintptr_t)at >= (uintptr_t)reservation);
-        assert((uintptr_t)at - (uintptr_t)reservation == (uint64_t)offset);
+        assert((uintptr_t)at - (uintptr_t)reservation == expected_prefix + (uint64_t)offset);
         assert(bytes <= RAM_MAP_CHUNK);
         if (mode == FAIL_SECOND_CHUNK && chunk_calls == 2) {
             errno = ENOMEM;
@@ -75,6 +76,7 @@ static void reset_faults(int failure) {
     assert(!reservation);
     mode = failure;
     whole_calls = reserve_calls = chunk_calls = release_calls = 0;
+    expected_prefix = 0;
 }
 int main(void) {
     char directory[] = "/tmp/henge-ram-map-XXXXXX";
@@ -108,6 +110,24 @@ int main(void) {
     win_ram_close(&ram);
     empty_directory(directory);
 #ifndef __CYGWIN__
+    reset_faults(NO_FAILURE);
+    expected_prefix = 256u << 20;
+    const size_t hybrid_size = 1024u << 20;
+    assert(win_ram_open(&ram, hybrid_size, 1536ull << 20, WIN_RAM_AUTO, directory, error, sizeof error) == 0);
+    assert(ram.file_backed && ram.physical_bytes == expected_prefix && reserve_calls == 1);
+    uint8_t *hybrid = ram.data;
+    hybrid[0] = 0x31;
+    hybrid[expected_prefix - 1] = 0x92;
+    hybrid[expected_prefix] = 0x76;
+    hybrid[hybrid_size - 1] = 0x56;
+    value = 0;
+    assert(pread(ram.fd, &value, 1, 0) == 1 && value == 0x76);
+    assert(lseek(ram.fd, 0, SEEK_END) == (off_t)(hybrid_size - expected_prefix));
+    assert(win_ram_writeback(&ram, 16u << 20) == 0 && hybrid[expected_prefix - 1] == 0x92);
+    win_ram_close(&ram);
+    assert(release_calls == 1);
+    empty_directory(directory);
+
     reset_faults(FAIL_WHOLE);
     int opened = win_ram_open(&ram, bytes, 1ull << 30, WIN_RAM_AUTO, directory, error, sizeof error);
     if (opened)

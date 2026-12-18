@@ -23,14 +23,18 @@ Windows 첫 부팅의 **Getting devices ready**에서 멈추면 다음 부팅 �
 
 ## Windows에서 그래픽 가속 확인
 
-1. `build/windows-directx/WindowsiOS-DirectX-ARM64.iso`를 iPad의 WindowsiOS 앱 `Shared` 폴더에 복사합니다. iPad에서 **Direct3D 11 (experimental)**을 켜고 Windows를 부팅합니다.
-2. 게스트 Windows에서 `http://10.0.2.4/WindowsiOS-DirectX-ARM64.iso`를 내려받아 탑재합니다. 관리자 명령 프롬프트에서 아래 명령을 실행합니다. `D:`를 ISO가 실제로 연결된 드라이브 문자로 바꿉니다. 드라이버의 원본 INF, 카탈로그 및 바이너리가 ISO에 그대로 들어 있습니다. [서명된 VirtIO 3D WDDM v0.6 드라이버](https://github.com/utmapp/viogpu-wddm/releases/tag/v0.6)
+1. iPad에서 **Direct3D 11 (experimental)**을 켜고 Windows를 부팅합니다. 앱이 **WINIOSHELP** 드라이브를 읽기 전용 NVMe로 연결합니다.
+2. Windows의 WINIOSHELP 드라이브에서 관리자 권한으로 `Install-GPU.cmd`를 실행합니다. 작업 표시줄이 나오지 않을 경우 **Display & Recovery → Windows Task Manager → Run new task → Browse**에서 파일을 선택할 수 있습니다. 드라이버의 원본 INF, 카탈로그 및 바이너리가 드라이브에 그대로 들어 있습니다. 관리자 명령 프롬프트에서도 아래 명령을 실행할 수 있습니다. `D:`는 실제 WINIOSHELP 드라이브 문자로 바꿉니다. [서명된 VirtIO 3D WDDM v0.6 드라이버](https://github.com/utmapp/viogpu-wddm/releases/tag/v0.6)
 
    ```bat
    pnputil /add-driver "D:\Driver\*.inf" /subdirs /install
    ```
 
-3. Windows를 다시 시작합니다. `dxdiag`의 디스플레이 탭에서 VirtIO 3D 어댑터와 Direct3D 가속을 확인합니다. ISO에 `Verify-DirectX.exe`가 있으면 셰이더까지 확인할 수 있습니다. 자체 빌드 시에는 Visual Studio C++ Build Tools가 설치된 Windows PC에서 `tools/build_windows_directx_probe.ps1`를 실행한 후 ISO를 다시 생성합니다. 검증 도구가 게스트의 VirtIO D3D11 장치에서 셰이더를 실행하고 예상 픽셀을 읽어야 통과입니다. [검증 도구 소스](../tools/windows_directx_smoke.c)
+3. Windows를 다시 시작합니다. `dxdiag`의 디스플레이 탭에서 VirtIO 3D 어댑터와 Direct3D 가속을 확인합니다. `Verify-DirectX.exe`가 포함되어 있으면 셰이더까지 확인할 수 있습니다. 자체 빌드 시에는 Visual Studio C++ Build Tools가 설치된 Windows PC에서 `tools/build_windows_directx_probe.ps1`를 실행한 후 준비 스크립트를 다시 실행합니다. 검증 도구가 게스트의 VirtIO D3D11 장치에서 셰이더를 실행하고 예상 픽셀을 읽어야 통과입니다. [검증 도구 소스](../tools/windows_directx_smoke.c)
+
+작업 표시줄이 나타나지 않으면 작업 관리자의 **Run new task**에서 WINIOSHELP 드라이브의 `Recover-Desktop.cmd`를 실행하고 Explorer 재시작을 확인합니다. Windows 로그인 화면도 이용하기 어렵고 Windows 복구 환경을 열 수 있다면 **고급 옵션 → 명령 프롬프트**에서 `diskpart`, `list volume`, `exit` 순서로 드라이브 문자를 확인합니다. WINIOSHELP 드라이브의 `Install-GPU-Offline.cmd D:`를 실행하며 `D:`는 실제 Windows 설치 드라이브로 바꿉니다. Windows를 재시작하면 설치된 드라이버를 검색합니다. [Microsoft DISM 오프라인 드라이버 설치](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/add-and-remove-drivers-to-an-offline-windows-image)
+
+기존 앱에서도 빌드 아티팩트의 `WindowsiOS-DirectX-ARM64.iso`를 Shared 폴더에 넣고 Windows에서 마운트해 같은 도구를 실행할 수 있습니다.
 
 Direct3D 11은 실험적입니다. VirtIO 큐, 펜스, 스캔아웃 전환에는 호스트 테스트가 있습니다. 실제 iPad에서 드라이버 초기화와 GPU 셰이더 결과를 확인하는 단계가 남아 있습니다.
 
@@ -54,9 +58,13 @@ iPad용 화면 셰이더는 Xcode 빌드 중에 컴파일합니다. 2D 화면은
 
 iPad는 기본적으로 Metal 출력의 긴 변을 최대 1920픽셀로 제한해 전체 화면 합성 부담을 줄입니다. Windows 안에서 선택한 해상도는 그대로 적용됩니다. 앱에서 **Display & Recovery → Native iPad Resolution**을 켜면 iPad의 전체 해상도를 사용합니다.
 
+렌더러가 큰 그래픽 버퍼 일부를 데스크톱으로 지정하면 원래 Metal 텍스처에서 지정된 영역만 표시합니다. 연속 프레임 갱신은 대기 중인 내부 펜스 뒤에 합치고, 완료한 화면을 표시할 기회를 확보합니다. 게스트가 요청한 펜스는 해당 컨텍스트와 링에서 각각 완료합니다.
+
 ## 가상 CPU 선택
 
 iPad 부팅 화면의 **Guest CPU**에서 가상 CPU 수를 조절합니다. 기본값은 4개입니다. iPadOS가 보고한 활성 프로세서 수에서 하나를 뺀 값을 상한으로 삼고, 2~8개 범위에서 설정합니다. 선택한 값은 다음 부팅에도 유지됩니다. 부팅 시 활성 프로세서 수가 줄었다면 그때의 상한을 적용합니다. 실제 적용된 개수는 부팅 상태와 `boot_status.txt`의 `cpus`에서 확인할 수 있습니다.
+
+**Fast desktop settings**를 누르면 4 vCPU(기기 상한에 맞춰 조절), 4GiB RAM, Automatic을 선택합니다. 여러 코어가 같은 ARM64 코드 블록을 동시에 요청하는 경우 이미 생성 중인 변환을 재사용합니다. `jit_reused_translations`와 `jit_total_resets`에서 실제 재사용 횟수와 JIT 초기화 횟수를 확인할 수 있습니다.
 
 여러 작업을 동시에 실행한다면 4개와 6개로 같은 작업의 완료 시간을 비교해 보세요. 가상 CPU마다 변환 캐시와 스레드가 필요합니다. 화면 반응이 느려지거나 메모리가 부족해지면 Windows를 종료한 뒤 개수를 줄이세요.
 
@@ -66,11 +74,11 @@ iPad 부팅 화면의 **Guest RAM**에서 2~16GiB를 256MiB 단위로 선택할 
 
 | 모드 | 동작 |
 | --- | --- |
-| **Automatic** | VM 시작 시 앱의 가용 메모리를 확인합니다. 선택한 게스트 RAM과 앱 여유 768MiB가 들어가면 익명 메모리를 쓰고, 여유가 부족하면 파일을 매핑합니다. |
+| **Automatic** | 선택한 RAM을 넣고도 앱 여유 768MiB가 있으면 익명 메모리를 사용합니다. 여유가 부족하면 앱 메모리 1.25GiB를 확보한 상태에서 게스트 RAM의 앞부분 최대 2GiB를 익명 메모리로, 나머지를 파일로 매핑합니다. `ram_physical_mb`에 익명 매핑 용량이 표시됩니다. |
 | **RAM** | 물리 메모리 경로를 사용합니다. 앱 메모리가 부족하면 부팅 전에 오류를 표시합니다. |
 | **Storage** | 앱 전용 임시 파일을 사용합니다. 선택한 게스트 RAM보다 1GiB 이상의 여유 공간이 더 필요합니다. |
 
-설정은 다음 VM 부팅에 적용됩니다. 파일 모드는 APFS에 공간을 예약한 뒤 게스트의 주소 공간에 매핑하고, 파일 이름을 제거합니다. 백그라운드에서 제한된 범위씩 비동기 쓰기 반영을 요청하며, VM을 종료하면 매핑과 할당된 공간이 해제됩니다. iPadOS가 페이지 회수와 앱 메모리 한도를 관리하며, 저장소 접근 지연과 메모리 압박은 기기에서 측정해야 합니다. [Apple 앱 가용 메모리 API](https://developer.apple.com/documentation/os/os_proc_available_memory) · [iPadOS Virtual Memory Swap](https://www.apple.com/newsroom/2022/10/ipados-16-is-available-today/)
+설정은 다음 VM 부팅에 적용됩니다. 파일 모드는 APFS에 공간을 예약한 뒤 게스트의 주소 공간에 매핑하고, 파일 이름을 제거합니다. 평상시에는 2초마다 최대 8MiB, 메모리 압박 시에는 250ms마다 최대 128MiB의 비동기 쓰기 반영을 요청합니다. VM을 종료하면 매핑과 할당된 공간이 해제됩니다. iPadOS가 페이지 회수와 앱 메모리 한도를 관리하며, 저장소 접근 지연과 메모리 압박은 기기에서 측정해야 합니다. [Apple 앱 가용 메모리 API](https://developer.apple.com/documentation/os/os_proc_available_memory) · [iPadOS Virtual Memory Swap](https://www.apple.com/newsroom/2022/10/ipados-16-is-available-today/)
 
 기기의 가상 주소 공간이 부족하면 해당 기능을 지원하는 개발 프로비저닝 프로필에서 Extended Virtual Addressing 및 Increased Memory Limit을 활성화한 후 `CODE_SIGN_ENTITLEMENTS=WindowsiOS-Memory.entitlements`로 서명해 시험할 수 있습니다. [Apple Extended Virtual Addressing](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.kernel.extended-virtual-addressing) · [Apple Increased Memory Limit](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.kernel.increased-memory-limit)
 
@@ -78,7 +86,7 @@ iPad 부팅 화면의 **Guest RAM**에서 2~16GiB를 256MiB 단위로 선택할 
 
 `make test-ipad`는 가상 CPU 수 제한, 분기 캐시 무효화와 주소 공간 ID 재사용, 코어별 메모리 쓰기 권한 추적, VirtIO GPU 명령, RAM 매핑, NVMe 쓰기를 확인합니다. macOS와 Linux에서 실행할 수 있습니다. `HV_BENCH_CPU=1 build/test_windows_cpu`는 32개 페이지의 분기 대상을 등록하고 사용자 분기 캐시를 초기화하는 작업을 2,000회 반복해 소요 시간을 출력합니다. 이 테스트는 호스트에서 실행하며 Windows 전체 실행 성능은 별도로 측정해야 합니다.
 
-주소 캐시의 짧은 목록이 넘치면 채워진 슬롯의 비트맵을 이용해 사용자·커널 항목을 정리합니다. GPU 펜스 완료는 토큰으로 조회하고 완료된 요청을 한 번에 회수합니다. `HV_BENCH_CPU=1 build/test_windows_cpu`와 `HV_BENCH_GPU=1 build/test_windows_gpu`에서 내부 작업 시간을 출력합니다. Linux x64 호스트의 3회 비교 중앙값에서 4,096페이지의 사용자 TLB 정리 1,000회는 111.0ms에서 12.4ms로, 펜스 완료 신호 51,200개는 17.35ms에서 0.96ms로 줄었습니다. iPad에서 게임 실행과 FPS를 측정하는 단계는 남아 있습니다.
+주소 캐시의 짧은 목록이 넘치면 채워진 슬롯의 비트맵을 이용해 사용자·커널 항목을 정리합니다. GPU 펜스 완료는 토큰으로 조회하고 완료된 요청을 한 번에 회수합니다. `HV_BENCH_CPU=1 build/test_windows_cpu`와 `HV_BENCH_GPU=1 build/test_windows_gpu`에서 내부 작업 시간을 출력합니다. 이전 Linux x64 호스트의 3회 비교 중앙값에서 4,096페이지의 사용자 TLB 정리 1,000회는 111.0ms에서 12.4ms로, 펜스 완료 신호 51,200개는 17.35ms에서 0.96ms로 줄었습니다. 새로운 처리 테스트에서는 완료가 지연된 512개의 프레임 갱신을 내부 펜스 2개로 처리하고, 한 시점에 최대 1개의 펜스만 대기하는 것을 확인합니다. iPad에서 부팅 시간, 게임 실행과 FPS를 측정하는 단계가 남아 있습니다.
 
 GitHub Actions의 **Build WindowsiOS for iPad**는 `main`에 푸시할 때마다 `macos-15-intel`에서 테스트와 iPad용 arm64 Xcode Release 빌드를 실행합니다. 수동 실행 시에는 `macos-26`도 선택할 수 있습니다.
 

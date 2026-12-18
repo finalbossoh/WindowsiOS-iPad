@@ -41,6 +41,7 @@ static BOOL regularFileAtPath(NSString *path, unsigned long long minBytes) {
     dispatch_queue_t _diagQueue;
     dispatch_queue_t _checkpointQueue;
     atomic_bool _checkpointPending;
+    atomic_bool _guestGPUDriverReady;
     dispatch_source_t _diagTimer;
     CFAbsoluteTime _bootStartTime;
     uint64_t _configuredRamMB;
@@ -445,6 +446,10 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         [frameworks stringByAppendingPathComponent:@"virglrenderer.1.framework/virglrenderer.1"]];
 }
 
+- (BOOL)guestGPUDriverReady {
+    return _vmRunning && atomic_load(&_guestGPUDriverReady);
+}
+
 - (void)prepareAndStartWithLayer:(nullable CAMetalLayer *)layer {
     if (layer) _pendingLayer = layer;
     if (_vmRunning || _starting || _unpacking) return;
@@ -554,6 +559,7 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     NSString *ramDirectory = isPad ? NSTemporaryDirectory() : nil;
     NSString *frameworks = self.direct3DEnabled && self.direct3DRuntimeInstalled ?
         NSBundle.mainBundle.privateFrameworksPath : nil;
+    NSString *toolsPath = [NSBundle.mainBundle pathForResource:@"WindowsiOS-Tools" ofType:@"img"];
 
     _configuredRamMB = ramMB;
     _configuredCPUs = isPad ? (int)self.guestCPUCount : WIN_CPU_DEFAULT;
@@ -583,6 +589,7 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
             .ram_mode = ramMode,
             .gpu_frameworks = frameworks.fileSystemRepresentation,
             .disk1_writable = 1,
+            .tools_disk = toolsPath.fileSystemRepresentation,
         };
         char details[512] = {0};
         BOOL created = hv_winvm_create(&cfg, details, sizeof details) == 0;
@@ -602,6 +609,7 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     }
 
     _vmRunning = YES;
+    atomic_store(&_guestGPUDriverReady, false);
     _bootStartTime = CFAbsoluteTimeGetCurrent();
     _diagTickCount = 0;
     _lastScreenshotFrames = 0;
@@ -610,7 +618,9 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     _lastWfiIdlePct = 0.0;
     _lastReportedFrames = 0;
     _lastReportedUptime = 0.0;
-    NSString *ramSource = hv_winvm_uses_storage_ram() ? @"storage-backed RAM" : @"RAM";
+    NSString *ramSource = @"RAM";
+    if (hv_winvm_uses_storage_ram())
+        ramSource = hv_winvm_physical_ram_bytes() ? @"hybrid RAM + storage" : @"storage-backed RAM";
     NSString *graphics = hv_winvm_metal_gpu_ready() ? @"VirtIO GPU / DXMT" : @"Metal framebuffer";
     [[UIApplication sharedApplication] setIdleTimerDisabled:YES];
 
@@ -688,12 +698,14 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     int kbdReady = 0, tabReady = 0;
     uint64_t usbDelivered = 0;
     uint64_t jitUsedBytes = 0, jitCapBytes = 0, jitFullFlushes = 0, wfiTicks = 0;
+    uint64_t jitResets = 0, jitReused = 0;
     double wfiIdlePct = _lastWfiIdlePct;
     NSString *gpuSnapshot = @"";
     if (running) {
         HvVirtioGpuStats gpu;
         int sampled = hv_winvm_gpu_stats(&gpu);
         if (sampled > 0) {
+            atomic_store(&_guestGPUDriverReady, (gpu.device_status & 4) != 0);
             gpuSnapshot = [NSString stringWithFormat:
                 @"gpu_device_status: 0x%02x\ngpu_control_requests: %llu\n"
                 @"gpu_last_command: 0x%04x\ngpu_pending_fences: %u\n"
@@ -706,9 +718,12 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
                 (gpu.device_status & 4) ? @"true" : @"false"];
         } else if (sampled < 0) {
             gpuSnapshot = @"gpu_stats: device busy\n";
+        } else {
+            atomic_store(&_guestGPUDriverReady, false);
         }
         hv_winvm_usb_stats(&kbdReady, &tabReady, &usbDelivered);
-        hv_winvm_engine_stats(&jitUsedBytes, &jitCapBytes, &jitFullFlushes, &wfiTicks);
+        hv_winvm_engine_stats(&jitUsedBytes, &jitCapBytes, &jitFullFlushes, &wfiTicks,
+                              &jitResets, &jitReused);
         uint64_t nowMach = mach_absolute_time();
         if (_lastMachTicks > 0 && nowMach > _lastMachTicks && wfiTicks >= _lastWfiTicks && _configuredCPUs > 0) {
             double pct = 100.0 * (double)(wfiTicks - _lastWfiTicks) /
@@ -737,10 +752,13 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         @"uptime_sec: %.1f\n"
         @"cpus: %d\n"
         @"ram_mb: %llu\n"
+        @"ram_physical_mb: %llu\n"
         @"avail_mem_mb: %llu\n"
         @"jit_used_mb: %.1f\n"
         @"jit_cap_mb: %.0f\n"
         @"jit_full_flushes: %llu\n"
+        @"jit_total_resets: %llu\n"
+        @"jit_reused_translations: %llu\n"
         @"wfi_idle_pct: %.1f\n"
         @"fb_size: %ux%u\n"
         @"frames_presented: %llu\n"
@@ -762,10 +780,13 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         uptime,
         _configuredCPUs,
         _configuredRamMB,
+        (unsigned long long)(hv_winvm_physical_ram_bytes() >> 20),
         [self availableMemoryMB],
         (double)jitUsedBytes / (1024.0 * 1024.0),
         (double)jitCapBytes / (1024.0 * 1024.0),
         jitFullFlushes,
+        jitResets,
+        jitReused,
         wfiIdlePct,
         w, h,
         frames,

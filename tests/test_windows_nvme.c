@@ -182,9 +182,30 @@ int main(void) {
     for (unsigned i = 512; i < 512 + zero_bytes; i++) assert(image[i] == 0);
     assert(submit(nv, 8, sizeof image / 512 - 1, 1024, 0, 0) == 0x80);
     assert(writes - before == 3);
-    free(nv->io_buf);
-    pthread_mutex_destroy(&nv->mu);
-    free(nv);
-    puts("PASS: NVMe direct reads, chained PRPs, writes and batched zeroing");
+
+    /* The recovery volume must remain readable and immutable. */
+    disk.readonly = 1;
+    nv->sq[0] = (HvNvmeSq){.pa = RAM_BASE + 0x2000, .size = 16, .cqid = 0, .valid = 1};
+    nv->cq[0] = (HvNvmeCq){.pa = RAM_BASE + 0x3000, .size = 16, .valid = 1};
+    uint8_t *identify = memory + 0x2000;
+    memset(identify, 0, 64);
+    identify[0] = 6; /* Identify Namespace */
+    identify[4] = 1;
+    uint64_t data_pa = RAM_BASE + 0x4000;
+    memcpy(identify + 24, &data_pa, sizeof data_pa);
+    nv->pci.bar_write(&nv->pci, 0, 0x1000, 1, 4);
+    assert(nv->cq[0].tail == 1 && memory[0x4000 + 99] == 1);
+    identify += 64;
+    memcpy(identify, memory + 0x2000, 64);
+    identify[40] = 1; /* Identify Controller */
+    nv->pci.bar_write(&nv->pci, 0, 0x1000, 2, 4);
+    assert(nv->cq[0].tail == 2 && memory[0x4000 + 531] == 5);
+    assert(submit(nv, 1, 0, 512, data_pa, 0) == 0x20);
+    assert(submit(nv, 8, 0, 512, 0, 0) == 0x20);
+    assert(submit(nv, 2, 0, 512, data_pa, 0) == 0);
+    assert(writes - before == 3 && !memcmp(image, memory + 0x4000, 512));
+    hv_nvme_destroy(nv);
+    assert(!bus.dev[0]);
+    puts("PASS: NVMe direct reads, chained PRPs, writes, batched zeroing and read-only media");
     return 0;
 }

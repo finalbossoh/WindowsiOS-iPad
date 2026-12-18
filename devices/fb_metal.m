@@ -185,6 +185,7 @@ static uint64_t quick_frame_hash(const uint8_t *px, uint32_t w, uint32_t h, uint
 
 - (id<MTLTexture>)drawTextureWithSize:(CGSize)drawableSize
                              revision:(HvPresentRevision *)revision
+                              visible:(WinFrameRect *)visible
                                cursor:(uint8_t *)cursorPixels
                              position:(int32_t *)position
                             hasCursor:(BOOL *)hasCursor {
@@ -210,7 +211,8 @@ static uint64_t quick_frame_hash(const uint8_t *px, uint32_t w, uint32_t h, uint
             revision->cursorImage = hv_virtio_gpu_cursor_image_revision(fb->gpu);
             BOOL copyCursor = !cursorTexture || revision->cursorImage != uploadedCursor;
             *hasCursor = hv_virtio_gpu_cursor(fb->gpu, copyCursor ? cursorPixels : NULL, 64 * 64 * 4, position);
-            gpuTexture = (__bridge id<MTLTexture>)hv_virtio_gpu_metal_texture(fb->gpu, &frame);
+            *visible = (WinFrameRect){0, 0, frame.width, frame.height};
+            gpuTexture = (__bridge id<MTLTexture>)hv_virtio_gpu_metal_texture(fb->gpu, &frame, visible);
             if (!gpuTexture && textureForScanout && uploadedRevision == revision->scanout &&
                 uploadedFrame == frame.addr) gpuTexture = texture;
             if (!gpuTexture) {
@@ -249,6 +251,7 @@ static uint64_t quick_frame_hash(const uint8_t *px, uint32_t w, uint32_t h, uint
         if (!lastPresented.gpu && revision->ramfbHash == lastPresented.ramfbHash &&
             CGSizeEqualToSize(drawableSize, lastDrawableSize)) return nil;
         [self prepareUploadTextureWithWidth:w height:h format:format forScanout:NO];
+        *visible = (WinFrameRect){0, 0, w, h};
     }
 
     [texture replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:pixels bytesPerRow:stride];
@@ -271,7 +274,8 @@ static uint64_t quick_frame_hash(const uint8_t *px, uint32_t w, uint32_t h, uint
     uint8_t cursorPixels[64 * 64 * 4];
     int32_t position[4];
     BOOL hasCursor = NO;
-    id<MTLTexture> frame = [self drawTextureWithSize:dsize revision:&revision cursor:cursorPixels
+    WinFrameRect visible = {0};
+    id<MTLTexture> frame = [self drawTextureWithSize:dsize revision:&revision visible:&visible cursor:cursorPixels
                                            position:position hasCursor:&hasCursor];
     os_unfair_lock_unlock(&lock);
     if (!frame) return NO;
@@ -285,8 +289,15 @@ static uint64_t quick_frame_hash(const uint8_t *px, uint32_t w, uint32_t h, uint
     }
 
     float dstAspect = (float)drawable.texture.width / (float)drawable.texture.height;
-    float srcAspect = (float)frame.width / (float)frame.height;
+    float srcAspect = (float)visible.width / (float)visible.height;
     float transform[4] = {fminf(1, srcAspect / dstAspect), fminf(1, dstAspect / srcAspect), 0, 0};
+    float inverseWidth = 1.0f / frame.width, inverseHeight = 1.0f / frame.height;
+    float crop[4] = {visible.width * inverseWidth, visible.height * inverseHeight,
+                     visible.x * inverseWidth, visible.y * inverseHeight};
+    /* Clamp the linear filter to the centers of the visible edge texels. */
+    float bounds[4] = {(visible.x + 0.5f) * inverseWidth, (visible.y + 0.5f) * inverseHeight,
+                       (visible.x + visible.width - 0.5f) * inverseWidth,
+                       (visible.y + visible.height - 0.5f) * inverseHeight};
 
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
     rp.colorAttachments[0].texture = drawable.texture;
@@ -302,6 +313,8 @@ static uint64_t quick_frame_hash(const uint8_t *px, uint32_t w, uint32_t h, uint
     }
     [enc setRenderPipelineState:pipeline];
     [enc setVertexBytes:transform length:sizeof(transform) atIndex:0];
+    [enc setVertexBytes:crop length:sizeof(crop) atIndex:1];
+    [enc setFragmentBytes:bounds length:sizeof(bounds) atIndex:0];
     [enc setFragmentTexture:frame atIndex:0];
     [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
 
@@ -321,16 +334,18 @@ static uint64_t quick_frame_hash(const uint8_t *px, uint32_t w, uint32_t h, uint
         float x = (float)position[0] - (float)position[2] + 32;
         float y = (float)position[1] - (float)position[3] + 32;
         float cursorTransform[4] = {
-            transform[0] * 64 / frame.width, transform[1] * 64 / frame.height,
-            transform[0] * (2 * x / frame.width - 1),
-            transform[1] * (1 - 2 * y / frame.height),
+            transform[0] * 64 / visible.width, transform[1] * 64 / visible.height,
+            transform[0] * (2 * x / visible.width - 1),
+            transform[1] * (1 - 2 * y / visible.height),
         };
+        const float cursorCrop[4] = {1, 1, 0, 0};
         NSUInteger left = (NSUInteger)((1 - transform[0]) * drawable.texture.width / 2);
         NSUInteger top = (NSUInteger)((1 - transform[1]) * drawable.texture.height / 2);
         [enc setScissorRect:(MTLScissorRect){left, top, drawable.texture.width - left * 2,
                                                      drawable.texture.height - top * 2}];
         [enc setRenderPipelineState:cursorPipeline];
         [enc setVertexBytes:cursorTransform length:sizeof(cursorTransform) atIndex:0];
+        [enc setVertexBytes:cursorCrop length:sizeof(cursorCrop) atIndex:1];
         [enc setFragmentTexture:cursorTexture atIndex:0];
         [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
     }

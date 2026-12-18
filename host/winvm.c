@@ -4,6 +4,9 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <TargetConditionals.h>
 #include <os/lock.h>
+#if TARGET_OS_IPHONE
+#include <os/proc.h>
+#endif
 #include <errno.h>
 #include <pthread.h>
 #include <pthread/qos.h>
@@ -28,11 +31,13 @@ static int ncpus = 1;
 static HvWinVirt board;
 static HvDisk disk0 = {.fd = -1};
 static HvDisk disk1 = {.fd = -1};
+static HvDisk tools_disk = {.fd = -1};
 static int net_on;
 static int share_on;
 static _Atomic int stop_requested;
 static WinRam managed_ram = {.fd = -1};
 static _Atomic int storage_ram_active, ram_pressure, ram_io_error, metal_gpu_ready;
+static _Atomic uint64_t physical_ram_bytes;
 static pthread_t ram_writer, kicker;
 static os_unfair_lock disk_lock = OS_UNFAIR_LOCK_INIT;
 static os_unfair_lock control_lock = OS_UNFAIR_LOCK_INIT;
@@ -182,6 +187,7 @@ int hv_winvm_save_png(const char *path) {
 }
 
 int hv_winvm_uses_storage_ram(void) { return atomic_load(&storage_ram_active); }
+uint64_t hv_winvm_physical_ram_bytes(void) { return atomic_load(&physical_ram_bytes); }
 int hv_winvm_metal_gpu_ready(void) { return atomic_load(&metal_gpu_ready); }
 void hv_winvm_memory_pressure(void) { atomic_store(&ram_pressure, 1); }
 
@@ -219,6 +225,10 @@ static void attach_metal_gpu(const char *frameworks) {
 }
 
 static void close_boot_files(void) {
+    hv_nvme_destroy(board.nvme_tools);
+    hv_nvme_destroy(board.nvme1);
+    hv_nvme_destroy(board.nvme0);
+    board.nvme_tools = board.nvme1 = board.nvme0 = NULL;
     hv_pflash_close(board.flash0);
     hv_pflash_close(board.flash1);
     board.flash0 = board.flash1 = NULL;
@@ -227,6 +237,7 @@ static void close_boot_files(void) {
     os_unfair_lock_lock(&disk_lock);
     hv_disk_close(&disk0);
     hv_disk_close(&disk1);
+    hv_disk_close(&tools_disk);
     os_unfair_lock_unlock(&disk_lock);
 }
 
@@ -245,6 +256,7 @@ int hv_winvm_create(const HvWinVmConfig *c, char *err, size_t errlen) {
     }
     atomic_store(&metal_gpu_ready, 0);
     atomic_store(&storage_ram_active, managed_ram.file_backed);
+    atomic_store(&physical_ram_bytes, c->ram_directory ? managed_ram.physical_bytes : ram_bytes);
     atomic_store(&ram_pressure, 0);
     atomic_store(&ram_io_error, 0);
     atomic_store(&stop_requested, 0);
@@ -294,6 +306,15 @@ int hv_winvm_create(const HvWinVmConfig *c, char *err, size_t errlen) {
         goto failed;
     }
     attach_metal_gpu(c->gpu_frameworks);
+    /* Append the recovery disk after the existing devices, including the GPU,
+     * so Windows retains the same PCI addresses and installed driver bindings. */
+    if (c->tools_disk && *c->tools_disk) {
+        if (hv_disk_open(&tools_disk, c->tools_disk, 0, 1) == 0) {
+            board.nvme_tools = hv_nvme_create(&m, board.pcie, &tools_disk, "WINIOSHELP");
+            if (!board.nvme_tools) hv_disk_close(&tools_disk);
+        }
+        if (!board.nvme_tools) fprintf(stderr, "winvm: recovery disk unavailable\n");
+    }
     hv_winvirt_reset_cpu(&board);
 
     struct sigaction ill = {.sa_flags = SA_SIGINFO | SA_ONSTACK};
@@ -333,6 +354,7 @@ failed:
     if (machine_started) hv_machine_free(&m);
     win_ram_close(&managed_ram);
     atomic_store(&storage_ram_active, 0);
+    atomic_store(&physical_ram_bytes, 0);
     return fail(err, errlen, error);
 }
 
@@ -352,8 +374,20 @@ static void *kicker_thread(void *unused) {
 static void *ram_writer_thread(void *unused) {
     (void)unused;
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+    unsigned ticks = 0;
     while (!atomic_load(&stop_requested)) {
-        size_t budget = atomic_exchange(&ram_pressure, 0) ? (128u << 20) : (16u << 20);
+        int pressure = atomic_exchange(&ram_pressure, 0);
+#if TARGET_OS_IPHONE
+        if (os_proc_available_memory() < (512u << 20)) pressure = 1;
+#endif
+        /* The VM system already writes back a mapped file. Limit proactive
+           writes during normal boot and retain the larger pressure budget. */
+        if (!pressure && (++ticks % 8u)) {
+            usleep(250000);
+            continue;
+        }
+        ticks = 0;
+        size_t budget = pressure ? (128u << 20) : (8u << 20);
         if (win_ram_writeback(&managed_ram, budget) != 0) {
             fprintf(stderr, "winvm: guest RAM writeback: %s\n", strerror(errno));
             atomic_store(&ram_io_error, 1);
@@ -504,6 +538,7 @@ static void finish_cpu0(int reason) {
     hv_machine_free(&m);
     win_ram_close(&managed_ram);
     atomic_store(&storage_ram_active, 0);
+    atomic_store(&physical_ram_bytes, 0);
     sigaction(SIGILL, &prior_ill, NULL);
     sigaction(SIGBUS, &prior_bus, NULL);
     sigaction(SIGSEGV, &prior_segv, NULL);
@@ -621,11 +656,14 @@ void hv_winvm_usb_stats(int *kbd_ready, int *tab_ready, uint64_t *delivered) {
 }
 
 void hv_winvm_engine_stats(uint64_t *jit_used_bytes, uint64_t *jit_cap_bytes,
-                           uint64_t *jit_full_flushes, uint64_t *wfi_ticks) {
+                           uint64_t *jit_full_flushes, uint64_t *wfi_ticks,
+                           uint64_t *jit_resets, uint64_t *jit_reused) {
     os_unfair_lock_lock(&control_lock);
-    if (jit_used_bytes) *jit_used_bytes = guest_active ? (uint64_t)m.jit.used * 4ull : 0;
+    if (jit_used_bytes) *jit_used_bytes = guest_active ? (uint64_t)__atomic_load_n(&m.jit.used, __ATOMIC_RELAXED) * 4ull : 0;
     if (jit_cap_bytes) *jit_cap_bytes = guest_active ? (uint64_t)m.jit.capacity * 4ull : 0;
-    if (jit_full_flushes) *jit_full_flushes = guest_active ? m.stats.flush_full : 0;
+    if (jit_full_flushes) *jit_full_flushes = guest_active ? __atomic_load_n(&m.stats.flush_full, __ATOMIC_RELAXED) : 0;
     if (wfi_ticks) *wfi_ticks = guest_active ? __atomic_load_n(&m.stats.wfi_ticks, __ATOMIC_RELAXED) : 0;
+    if (jit_resets) *jit_resets = guest_active ? __atomic_load_n(&m.stats.block_flushes, __ATOMIC_RELAXED) : 0;
+    if (jit_reused) *jit_reused = guest_active ? __atomic_load_n(&m.stats.translations_reused, __ATOMIC_RELAXED) : 0;
     os_unfair_lock_unlock(&control_lock);
 }

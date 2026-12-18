@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define MAX_RES 1024
 #define RESOURCE_BUCKETS (MAX_RES * 2)
@@ -15,6 +16,7 @@
 #define QUEUE_BATCH 64
 #define MAX_BACKING 65536
 #define SCANOUT_HISTORY 16
+#define SCANOUT_PRESENTER_WINDOW_NS UINT64_C(16000000)
 #define MAX_GPU_BYTES (UINT64_C(2) << 30)
 #define OK 0x1100u
 #define BAD 0x1200u
@@ -66,9 +68,11 @@ struct HvVirtioGpu {
     unsigned pending_count, completed_count;
     uint32_t scanout, x, y, width, height, stride, offset, generation;
     uint64_t publish_fence;
+    uint64_t scanout_present_until;
     uint64_t scanout_revision, cursor_revision, cursor_image_revision;
     WinFrameRect scanout_damage[SCANOUT_HISTORY];
     int frame_ready;
+    int scanout_dirty;
     int readback_pending;
     int reset_pending;
     void *texture;
@@ -123,6 +127,8 @@ static void clear_scanout(HvVirtioGpu *g) {
     g->frame_ready = 0;
     g->readback_pending = 0;
     g->publish_fence = 0;
+    g->scanout_dirty = 0;
+    g->scanout_present_until = 0;
     g->generation++;
 }
 
@@ -130,11 +136,21 @@ static WinFrameRect full_scanout(const HvVirtioGpu *g) {
     return (WinFrameRect){.width = g->width, .height = g->height};
 }
 
+static uint64_t monotonic_ns(void) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return 0;
+    return (uint64_t)now.tv_sec * UINT64_C(1000000000) + now.tv_nsec;
+}
+
 static void publish_scanout(HvVirtioGpu *g, WinFrameRect damage) {
     g->frame_ready = 1;
     g->publish_fence = 0;
     g->scanout_revision++;
     g->scanout_damage[g->scanout_revision % SCANOUT_HISTORY] = damage.width ? damage : full_scanout(g);
+    /* Give the Metal presenter a chance to consume a completed texture even
+     * when the compositor has already queued another unfenced refresh. */
+    uint64_t now = g->scanout_dirty && g->texture ? monotonic_ns() : 0;
+    g->scanout_present_until = now ? now + SCANOUT_PRESENTER_WINDOW_NS : 0;
 }
 
 static void update_scanout(HvVirtioGpu *g, WinFrameRect damage) {
@@ -362,7 +378,11 @@ static int defer_fence(HvVirtioGpu *g, const HvVirtqElem *e, const uint8_t *resp
     p->token = ++g->next_fence;
     p->publish = publish;
     if (publish) {
-        g->frame_ready = 0;
+        Resource *r = resource(g, g->scanout);
+        /* A CPU readback from the preceding fence remains usable while the
+         * renderer prepares the next image. Shared renderer textures may be
+         * sampled only after completion of the new presentation fence. */
+        if (!r || r->blob != 2 || g->texture || !r->pixels) g->frame_ready = 0;
         g->publish_fence = p->token;
     }
     pthread_mutex_lock(&g->fence_mu);
@@ -386,6 +406,22 @@ static int defer_fence(HvVirtioGpu *g, const HvVirtqElem *e, const uint8_t *resp
         pthread_mutex_unlock(&g->fence_mu);
     }
     return 0;
+}
+
+static void schedule_scanout_fence(HvVirtioGpu *g) {
+    if (!g->scanout_dirty || g->publish_fence) return;
+    if (g->scanout_present_until) {
+        uint64_t now = monotonic_ns();
+        if (now && now < g->scanout_present_until) return;
+    }
+    Resource *r = resource(g, g->scanout);
+    if (r && context(g, r->owner)) {
+        if (defer_fence(g, NULL, NULL, r->owner, 0, 1)) return;
+    } else if (r) {
+        update_scanout(g, (WinFrameRect){0});
+    }
+    g->scanout_dirty = 0;
+    g->scanout_present_until = 0;
 }
 static void edid(uint8_t *p) {
     memset(p, 0, 128);
@@ -475,9 +511,8 @@ static uint32_t command(HvVirtioGpu *g, const uint8_t *p, size_t n, uint8_t *out
             return BAD_PARAMETER;
         void *texture = NULL;
         if (r->blob == 2) {
-            if (x || y || w != r->width || h != r->height)
-                return BAD_PARAMETER;
-            texture = g->backend.texture(g->backend.opaque, id, w, h, r->format, w * 4, 0);
+            texture = g->backend.texture(g->backend.opaque, id, r->width, r->height,
+                                         r->format, r->width * 4, 0);
             if (!texture) {
                 if (!r->pixels)
                     r->pixels = malloc((size_t)r->size);
@@ -643,15 +678,22 @@ static uint32_t command(HvVirtioGpu *g, const uint8_t *p, size_t n, uint8_t *out
             (uint64_t)stride * h > r->size - offset ||
             !visible_w || !visible_h || a >= w || b >= h || visible_w > w - a || visible_h > h - b)
             return BAD_PARAMETER;
-        uint32_t visible_offset = offset + b * stride + a * 4;
-        if (g->scanout == id && g->width == visible_w && g->height == visible_h &&
-            g->stride == stride && g->offset == visible_offset && r->format == fmt &&
-            (g->texture || r->map)) {
+        int same_surface = g->scanout == id && r->width == w && r->height == h &&
+                           g->stride == stride && g->offset == offset && r->format == fmt;
+        if (same_surface && g->width == visible_w && g->height == visible_h &&
+            g->x == a && g->y == b && (g->texture || r->map)) {
             *scanout_changed = 1;
             return OK;
         }
-        void *texture = g->backend.texture(g->backend.opaque, id, visible_w, visible_h,
-                                           fmt, stride, visible_offset);
+        /* Metal requires aligned texture offsets. Import the full surface once
+         * and crop it during presentation, including arbitrary pixel offsets. */
+        void *texture = NULL;
+        if (same_surface && g->texture) {
+            texture = g->texture;
+            g->texture = NULL; /* Keep the import across crop changes. */
+        } else {
+            texture = g->backend.texture(g->backend.opaque, id, w, h, fmt, stride, offset);
+        }
         if (!texture && !r->map)
             return BAD_RESOURCE;
         clear_scanout(g);
@@ -659,9 +701,12 @@ static uint32_t command(HvVirtioGpu *g, const uint8_t *p, size_t n, uint8_t *out
         g->scanout = id;
         g->width = visible_w;
         g->height = visible_h;
-        g->x = g->y = 0;
+        g->x = a;
+        g->y = b;
         g->stride = stride;
-        g->offset = visible_offset;
+        g->offset = offset;
+        r->width = w;
+        r->height = h;
         r->format = fmt;
         *scanout_changed = 1;
         return OK;
@@ -899,27 +944,32 @@ static void drain_queue(HvVirtio *v, int qi) {
         w32(out, status);
         uint32_t flags = u32(header + 4);
         uint32_t ctx = u32(header + 16);
-        int publish = 0;
+        uint32_t owner = 0;
         if (status == OK && scanout_changed) {
             Resource *r = resource(g, g->scanout);
-            if (r && r->blob && context(g, r->owner)) {
-                ctx = r->owner;
-                publish = 1;
-            } else
+            if (r && r->blob && context(g, r->owner))
+                owner = r->owner;
+            else
                 update_scanout(g, damage);
         }
+        if (!ctx) ctx = owner;
         if (status == OK && context(g, ctx) && (flags & 1)) {
             uint32_t ring = (flags & 2) ? header[20] : 0;
+            int publish = owner && ctx == owner;
             if (ring >= 64 || defer_fence(g, &e, out, ctx, ring, publish)) {
                 w32(out, OOM);
                 complete(g, &e, out, 24);
+                if (owner) g->scanout_dirty = 1;
+            } else if (owner) {
+                if (!publish) g->scanout_dirty = 1;
+                else if (!ring) g->scanout_dirty = 0;
             }
         } else {
             /* The host still needs to wait before sampling a new scanout. An
-             * unfenced guest command must not wait for that internal fence. */
+             * unfenced guest command must not wait for that internal fence.
+             * Merge refreshes into one presentation fence after this batch. */
             complete(g, &e, out, size);
-            if (publish)
-                defer_fence(g, NULL, NULL, ctx, 0, 1);
+            if (owner) g->scanout_dirty = 1;
         }
     }
 }
@@ -1059,7 +1109,7 @@ HvVirtioGpu *hv_virtio_gpu_create(HvMachine *m, HvPcie *p, WinGpuBackend *backen
 int hv_virtio_gpu_has_work(HvVirtioGpu *g) {
     if (!g)
         return 0;
-    if (g->reset_pending || g->pending_count)
+    if (g->reset_pending || g->pending_count || g->scanout_dirty)
         return 1;
     /* Checking the ring index also notices entries published without a new
      * doorbell, including a batch that filled the previous poll's budget. */
@@ -1077,6 +1127,7 @@ void hv_virtio_gpu_poll(HvVirtioGpu *g) {
         perform_reset(&g->vio);
         g->reset_pending = 0;
     }
+    uint64_t previous_revision = g->scanout_revision;
     retire(g);
     if (g->vio.status & 4)
         for (int qi = 1; qi >= 0; qi--)
@@ -1085,6 +1136,11 @@ void hv_virtio_gpu_poll(HvVirtioGpu *g) {
     retire(g);
     /* A single readback covers all completed updates to the current scanout. */
     readback_scanout(g);
+    if (g->scanout_revision == previous_revision || !g->frame_ready) {
+        schedule_scanout_fence(g);
+        retire(g);
+        readback_scanout(g);
+    }
 }
 void hv_virtio_gpu_destroy(HvVirtioGpu *g) {
     if (!g)
@@ -1167,6 +1223,7 @@ int hv_virtio_gpu_frame_update(HvVirtioGpu *g, const WinRamfb *expected, uint64_
     if (!same_frame(g, expected))
         return 0;
     Resource *r = resource(g, g->scanout);
+    if (r->blob == 2 && g->texture) return 0;
     void *src = r->pixels ? r->pixels : r->map;
     if (!src)
         return 0;
@@ -1177,8 +1234,11 @@ int hv_virtio_gpu_frame_update(HvVirtioGpu *g, const WinRamfb *expected, uint64_
                           scanout_damage_since(g, previous_revision) : full_scanout(g);
     return win_frame_blit_rect(&f, damage, src, 0, r->size, dst, cap, row);
 }
-void *hv_virtio_gpu_metal_texture(HvVirtioGpu *g, const WinRamfb *expected) {
-    return same_frame(g, expected) ? g->texture : NULL;
+void *hv_virtio_gpu_metal_texture(HvVirtioGpu *g, const WinRamfb *expected, WinFrameRect *visible) {
+    if (!same_frame(g, expected) || !g->texture) return NULL;
+    g->scanout_present_until = 0;
+    if (visible) *visible = (WinFrameRect){g->x, g->y, g->width, g->height};
+    return g->texture;
 }
 uint64_t hv_virtio_gpu_cursor_image_revision(const HvVirtioGpu *g) {
     return g->cursor_image_revision;

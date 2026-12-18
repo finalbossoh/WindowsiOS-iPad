@@ -7,7 +7,7 @@
 enum { WIN_RAM_AUTO = 0, WIN_RAM_PHYSICAL = 1, WIN_RAM_FILE = 2 };
 typedef struct {
     void *data;
-    size_t size, writeback_offset;
+    size_t size, physical_bytes, writeback_offset;
     int fd, file_backed;
 } WinRam;
 int win_ram_open(WinRam *r, uint64_t bytes, uint64_t available, int mode, const char *directory,

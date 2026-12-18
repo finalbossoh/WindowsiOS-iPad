@@ -76,6 +76,7 @@ typedef struct HvWinVirt {
     HvVirtioNet *net;
     HvNvme *nvme0;
     HvNvme *nvme1;
+    HvNvme *nvme_tools;
     HvXhci *usb;
     HvHda *hda;
     HvVirtioSnd *snd;

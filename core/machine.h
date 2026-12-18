@@ -58,6 +58,7 @@ typedef struct HvBlock {
 #define HV_MAX_RAM 8
 #define HV_MAX_MMIO 48
 #define HV_BLOCK_HASH (1 << 21) /* one bucket per block: chains are walked on every front-cache miss */
+#define HV_TRANSLATION_LOCKS 256
 #define HV_JC_BITS 16
 #define HV_MAX_BLOCKS (3 << 20) /* a macOS boot runs well over a million distinct blocks; a full flush retranslates them all */
 #define HV_PROF_RING (1 << 16)
@@ -66,6 +67,7 @@ typedef struct HvBlock {
 /* Counters for --stats: where the time goes. */
 typedef struct HvStats {
     uint64_t blocks, translations, block_flushes;
+    uint64_t translations_reused; /* another vCPU translated the same miss while we waited */
     uint64_t flush_smc, flush_ic, flush_full;  /* why translations were dropped */
     uint64_t chained, ijc_fills, ijc_resets;
     uint64_t xchained;
@@ -250,6 +252,8 @@ typedef struct HvMachine {
     pthread_mutex_t dev_mu;
     /* Translating and inserting blocks, the JIT region and the slots. */
     pthread_mutex_t tr_mu;
+    pthread_mutex_t translation_locks[HV_TRANSLATION_LOCKS];
+    unsigned translation_locks_initialized;
     /* Stopping every CPU to flush all translations. */
     pthread_mutex_t stw_mu;
     pthread_cond_t stw_cv;

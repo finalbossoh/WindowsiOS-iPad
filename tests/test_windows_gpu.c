@@ -196,8 +196,6 @@ static void *texture(void *p, uint32_t id, uint32_t w, uint32_t h, uint32_t fmt,
     Fake *f = p;
     assert((id == 8 || id == 10) && fmt == 1 && stride == 256);
     f->texture_requests++;
-    if (id == 8 && w == 32 && h == 32 && off == 2 * stride + 3 * 4)
-        return NULL; /* An unaligned crop uses the mapped resource. */
     assert(w == 64 && h == 64 && off == 0);
     return f->force_readback ? NULL : f;
 }
@@ -368,19 +366,22 @@ static void *finish_thread(void *p) {
 }
 
 static void test_fence_burst(HvVirtioGpu *g) {
-    const unsigned count = 512;
-    uint64_t tokens[512];
+    /* The 16-entry descriptor ring permits eight outstanding guest requests. */
+    const unsigned count = 8;
+    uint64_t tokens[8];
     HvVirtioGpuStats stats;
     fake.delayed = 1;
-    begin(0x104, 0);
+    begin(0x104, 3);
+    w32(request + 4, 1);
     w32(request + 32, 64);
     w32(request + 36, 64);
     w32(request + 40, 8);
     const unsigned rounds = getenv("HV_BENCH_GPU") ? 100 : 1;
     clock_t callback_time = 0, retire_time = 0;
     for (unsigned round = 0; round < rounds; round++) {
+        uint16_t before = used(0);
         for (unsigned i = 0; i < count; i++) {
-            ok(g, 48);
+            send(g, 0, 48, 4096);
             tokens[i] = fake.token;
         }
         hv_virtio_gpu_get_stats(g, &stats);
@@ -396,22 +397,23 @@ static void test_fence_burst(HvVirtioGpu *g) {
         poll_device(g);
         retire_time += clock() - start;
         hv_virtio_gpu_get_stats(g, &stats);
-        assert(!stats.pending_fences && stats.scanout_ready);
+        assert(!stats.pending_fences && stats.scanout_ready && used(0) == (uint16_t)(before + count));
         fake.done(fake.cookie, fake.ctx, fake.ring, tokens[count - 1]);
         assert(!hv_virtio_gpu_has_work(g));
     }
-    /* Retire alternating entries, then append behind the remaining tail. */
+    /* Retire the first half, then append behind the remaining tail using
+     * only descriptors that have been returned to the driver. */
     for (unsigned i = 0; i < count; i++) {
-        ok(g, 48);
+        send(g, 0, 48, 4096);
         tokens[i] = fake.token;
     }
-    for (unsigned i = 1; i < count; i += 2)
+    for (unsigned i = 0; i < count / 2; i++)
         fake.done(fake.cookie, fake.ctx, fake.ring, tokens[i]);
     poll_device(g);
     hv_virtio_gpu_get_stats(g, &stats);
     assert(stats.pending_fences == count / 2);
-    for (unsigned i = 1; i < count; i += 2) {
-        ok(g, 48);
+    for (unsigned i = 0; i < count / 2; i++) {
+        send(g, 0, 48, 4096);
         tokens[i] = fake.token;
     }
     for (unsigned i = count; i > 0; i--)
@@ -424,6 +426,32 @@ static void test_fence_burst(HvVirtioGpu *g) {
         printf("%u rounds of %u GPU fence callbacks: %.3f ms, retirement: %.3f ms\n",
                rounds, count, 1000.0 * callback_time / CLOCKS_PER_SEC,
                1000.0 * retire_time / CLOCKS_PER_SEC);
+}
+
+static void test_coalesced_scanout(HvVirtioGpu *g) {
+    fake.delayed = 1;
+    begin(0x104, 0);
+    w32(request + 32, 64);
+    w32(request + 36, 64);
+    w32(request + 40, 8);
+    uint16_t before = used(0);
+    ok(g, 48);
+    uint64_t token = fake.token;
+    for (unsigned i = 0; i < 511; i++) ok(g, 48);
+    HvVirtioGpuStats stats;
+    hv_virtio_gpu_get_stats(g, &stats);
+    assert(stats.pending_fences == 1 && fake.token == token && used(0) == (uint16_t)(before + 512));
+    fake.done(fake.cookie, fake.ctx, fake.ring, token);
+    poll_device(g);
+    WinRamfb frame;
+    assert(hv_virtio_gpu_frame_info(g, &frame) == 1);
+    assert(hv_virtio_gpu_metal_texture(g, &frame, NULL) == &fake);
+    poll_device(g);
+    assert(fake.token != token && hv_virtio_gpu_frame_info(g, &frame) == -1);
+    fake.done(fake.cookie, fake.ctx, fake.ring, fake.token);
+    poll_device(g);
+    assert(hv_virtio_gpu_frame_info(g, &frame) == 1 && !hv_virtio_gpu_has_work(g));
+    fake.delayed = 0;
 }
 int main(void) {
     hv_self = machine.cpu = &cpus[0];
@@ -557,7 +585,7 @@ int main(void) {
     ok(g, 96);
     WinRamfb frame;
     assert(hv_virtio_gpu_frame_info(g, &frame) == 1 && frame.width == 64 &&
-           hv_virtio_gpu_metal_texture(g, &frame) == &fake);
+           hv_virtio_gpu_metal_texture(g, &frame, NULL) == &fake);
     uint64_t frame_revision, cursor_revision, first_frame;
     hv_virtio_gpu_revisions(g, &first_frame, &cursor_revision);
     assert(first_frame > 0);
@@ -588,6 +616,7 @@ int main(void) {
     assert(hv_virtio_gpu_frame_info(g, &frame) == 1);
     fake.delayed = 0;
     test_fence_burst(g);
+    test_coalesced_scanout(g);
     uint8_t pixels[64 * 64 * 4];
     assert(hv_virtio_gpu_frame_blit(g, &frame, pixels, sizeof pixels, 256));
     assert(r32(pixels + 36) == 0x7cab391e);
@@ -615,11 +644,15 @@ int main(void) {
     w32(request + 56, 1);
     w32(request + 64, 256);
     memset(fake.blob[8] + 2 * 256 + 3 * 4, 0x7e, 32 * 4);
+    unsigned texture_requests = fake.texture_requests;
     ok(g, 96);
     WinRamfb crop;
     assert(hv_virtio_gpu_frame_info(g, &crop) == 1 && crop.width == 32 && crop.height == 32 &&
            hv_virtio_gpu_frame_blit(g, &crop, pixels, sizeof pixels, 128) && pixels[0] == 0x7e);
-    unsigned texture_requests = fake.texture_requests;
+    WinFrameRect visible;
+    assert(hv_virtio_gpu_metal_texture(g, &crop, &visible) == &fake &&
+           visible.x == 3 && visible.y == 2 && visible.width == 32 && visible.height == 32 &&
+           fake.texture_requests == texture_requests);
     ok(g, 96);
     assert(hv_virtio_gpu_frame_info(g, &crop) == 1 && fake.texture_requests == texture_requests);
     w32(request + 24, 33);
@@ -784,7 +817,7 @@ int main(void) {
     ok(g, 48);
     /* A native texture can be presented even when a CPU snapshot is unavailable. */
     assert(hv_virtio_gpu_frame_info(g, &frame) == 1 &&
-           hv_virtio_gpu_metal_texture(g, &frame) == &fake &&
+           hv_virtio_gpu_metal_texture(g, &frame, NULL) == &fake &&
            !hv_virtio_gpu_frame_blit(g, &frame, pixels, sizeof pixels, 256) && !fake.readbacks);
     fake.force_readback = 1;
     ok(g, 48);

@@ -9,15 +9,17 @@ struct FrameVertex {
     float2 uv;
 };
 
-vertex FrameVertex fb_vs(uint vid [[vertex_id]], constant float4 &transform [[buffer(0)]]) {
+vertex FrameVertex fb_vs(uint vid [[vertex_id]], constant float4 &transform [[buffer(0)]],
+                         constant float4 &crop [[buffer(1)]]) {
     const float2 quad[4] = {float2(-1, -1), float2(1, -1), float2(-1, 1), float2(1, 1)};
     const float2 uv[4] = {float2(0, 1), float2(1, 1), float2(0, 0), float2(1, 0)};
-    return {float4(quad[vid] * transform.xy + transform.zw, 0.0, 1.0), uv[vid]};
+    return {float4(quad[vid] * transform.xy + transform.zw, 0.0, 1.0), uv[vid] * crop.xy + crop.zw};
 }
 
-fragment float4 fb_fs(FrameVertex in [[stage_in]], texture2d<float> tex [[texture(0)]]) {
+fragment float4 fb_fs(FrameVertex in [[stage_in]], texture2d<float> tex [[texture(0)]],
+                       constant float4 &bounds [[buffer(0)]]) {
     constexpr sampler filter(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
-    return float4(tex.sample(filter, in.uv).rgb, 1.0);
+    return float4(tex.sample(filter, clamp(in.uv, bounds.xy, bounds.zw)).rgb, 1.0);
 }
 
 fragment float4 fb_cursor_fs(FrameVertex in [[stage_in]], texture2d<float> tex [[texture(0)]]) {

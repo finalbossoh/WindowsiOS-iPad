@@ -31,6 +31,7 @@ typedef struct HvWinVmConfig {
     int ram_mode;                /* WIN_RAM_AUTO, WIN_RAM_PHYSICAL, or WIN_RAM_FILE. */
     const char *gpu_frameworks;  /* Optional iOS Neptune/DXMT frameworks directory. */
     int disk1_writable;         /* Installer images remain read-only by default. */
+    const char *tools_disk;     /* Optional bundled, read-only Windows recovery volume. */
 } HvWinVmConfig;
 
 int hv_winvm_create(const HvWinVmConfig *cfg, char *err, size_t errlen);
@@ -40,6 +41,7 @@ void hv_winvm_stop(void);
 void hv_winvm_power_button(void);
 void hv_winvm_flush_disks(void);
 int hv_winvm_uses_storage_ram(void);
+uint64_t hv_winvm_physical_ram_bytes(void);
 void hv_winvm_memory_pressure(void);
 int hv_winvm_metal_gpu_ready(void);
 /* 1 if sampled, 0 if inactive, -1 if the guest device lock is busy. */
@@ -60,7 +62,8 @@ void hv_winvm_tablet(double x_norm, double y_norm, uint8_t buttons, int8_t wheel
 void hv_winvm_send_ctrl_alt_del(void);
 void hv_winvm_usb_stats(int *kbd_ready, int *tab_ready, uint64_t *delivered);
 void hv_winvm_engine_stats(uint64_t *jit_used_bytes, uint64_t *jit_cap_bytes,
-                           uint64_t *jit_full_flushes, uint64_t *wfi_ticks);
+                           uint64_t *jit_full_flushes, uint64_t *wfi_ticks,
+                           uint64_t *jit_resets, uint64_t *jit_reused);
 int hv_winvm_share_up(void);
 
 HvMachine *hv_winvm_machine(void);

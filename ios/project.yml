@@ -115,4 +115,5 @@ targets:
               codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" --timestamp=none "$destination/$framework"
             fi
           done
+          ditto "$source/WindowsiOS-Tools.img" "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/WindowsiOS-Tools.img"
           ditto "$source/legal" "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/DirectX-Licenses"

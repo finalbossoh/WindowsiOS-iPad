@@ -86,6 +86,10 @@ static int init_rest(HvMachine *m, int cpu_capacity) {
     pthread_mutexattr_settype(&ra, PTHREAD_MUTEX_RECURSIVE);
     pthread_mutex_init(&m->dev_mu, &ra);
     pthread_mutex_init(&m->tr_mu, NULL);
+    for (unsigned i = 0; i < HV_TRANSLATION_LOCKS; i++) {
+        if (pthread_mutex_init(&m->translation_locks[i], NULL) != 0) return -1;
+        m->translation_locks_initialized++;
+    }
     pthread_mutex_init(&m->stw_mu, NULL);
     pthread_cond_init(&m->stw_cv, NULL);
     for (int i = 0; i < cpu_capacity; i++) {
@@ -260,6 +264,9 @@ void hv_machine_wake(HvMachine *m) {
 
 void hv_machine_free(HvMachine *m) {
     hv_jit_region_close(&m->jit);
+    for (unsigned i = 0; i < m->translation_locks_initialized; i++)
+        pthread_mutex_destroy(&m->translation_locks[i]);
+    m->translation_locks_initialized = 0;
     for (int i = 0; i < m->nram; i++) {
         free(m->ram[i].code_pages);
         free(m->ram[i].page_gen);

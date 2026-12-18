@@ -1,5 +1,6 @@
 #include "nvme.h"
 
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,6 +43,13 @@ static uint32_t page_size_of(const HvNvme *nv) {
 
 typedef int (*NvmeSpan)(HvNvme *, uint64_t, uint32_t, void *);
 
+static uint8_t *dma_ram(HvNvme *nv, uint64_t pa, uint32_t len, int to_guest) {
+    HvRam *ram = hv_ram_lookup(nv->m, pa);
+    if (!ram || len > ram->size - (pa - ram->pa) || (to_guest && ram->readonly))
+        return NULL;
+    return ram->host + (pa - ram->pa);
+}
+
 /* PRP1, PRP2 and chained PRP lists describe the same spans for DMA and file I/O. */
 static inline int visit_prps(HvNvme *nv, uint64_t prp1, uint64_t prp2, uint32_t len,
                              NvmeSpan span, void *opaque) {
@@ -67,16 +75,20 @@ static inline int visit_prps(HvNvme *nv, uint64_t prp1, uint64_t prp2, uint32_t 
     uint32_t list_off = (uint32_t)(list_pa & (ps - 1));
     if (list_off & 7) return -1;
     list_pa &= pmask;
+    const uint8_t *list = dma_ram(nv, list_pa, ps, 0);
+    if (!list) return -1;
     while (len > 0) {
         /* If at last 8-byte slot of PRP list page and >1 page remains, chain to next PRP list page */
         if (list_off + 8 == ps && len > ps) {
             uint64_t next_list = 0;
-            if (hv_phys_read(nv->m, list_pa + list_off, &next_list, 8) != 0) return -1;
+            memcpy(&next_list, list + list_off, sizeof next_list);
             list_pa = next_list & pmask;
+            list = dma_ram(nv, list_pa, ps, 0);
+            if (!list) return -1;
             list_off = 0;
         }
         uint64_t entry_pa = 0;
-        if (hv_phys_read(nv->m, list_pa + list_off, &entry_pa, 8) != 0) return -1;
+        memcpy(&entry_pa, list + list_off, sizeof entry_pa);
         entry_pa &= pmask;
         list_off += 8;
 
@@ -94,8 +106,11 @@ typedef struct {
 
 static int copy_span(HvNvme *nv, uint64_t pa, uint32_t len, void *opaque) {
     NvmeBounce *copy = opaque;
-    int result = copy->to_guest ? hv_phys_write(nv->m, pa, copy->cursor, len)
-                                : hv_phys_read(nv->m, pa, copy->cursor, len);
+    uint8_t *target = dma_ram(nv, pa, len, copy->to_guest);
+    if (!target) return -1;
+    int result = 0;
+    if (copy->to_guest) result = hv_phys_write(nv->m, pa, copy->cursor, len);
+    else memcpy(copy->cursor, target, len);
     copy->cursor += len;
     return result;
 }
@@ -105,7 +120,9 @@ static int nvme_dma_prp(HvNvme *nv, uint64_t prp1, uint64_t prp2, void *buf, uin
     return visit_prps(nv, prp1, prp2, len, copy_span, &copy);
 }
 
-static void nvme_update_intx(HvNvme *nv) {
+/* nv->mu protects queue state. The shared PCI lock covers only interrupt
+ * routing and configuration, never the host disk read/write/flush. */
+static void nvme_update_intx_locked(HvNvme *nv) {
     if (hv_pci_msix_enabled(&nv->pci)) {
         hv_pci_set_intx(&nv->pci, 0);
         return;
@@ -118,6 +135,12 @@ static void nvme_update_intx(HvNvme *nv) {
         }
     }
     hv_pci_set_intx(&nv->pci, (active & ~nv->intms) != 0);
+}
+
+static void nvme_update_intx(HvNvme *nv) {
+    hv_dev_lock(nv->m);
+    nvme_update_intx_locked(nv);
+    hv_dev_unlock(nv->m);
 }
 
 static void post_cqe(HvNvme *nv, HvNvmeSq *sq, uint16_t sqid, uint16_t cid, uint32_t dw0, uint16_t status_code) {
@@ -133,7 +156,12 @@ static void post_cqe(HvNvme *nv, HvNvmeSq *sq, uint16_t sqid, uint16_t cid, uint
         .status = (uint16_t)((status_code << 1) | (cq->phase & 1)),
     };
     uint64_t cqe_pa = cq->pa + (uint64_t)cq->tail * 16u;
-    hv_phys_write(nv->m, cqe_pa, &cqe, 16);
+    if (!dma_ram(nv, cqe_pa, sizeof cqe, 1)) return;
+    /* Windows can poll the phase bit on another vCPU. Publish it after the
+     * other completion fields and the data transfer are visible. */
+    hv_phys_write(nv->m, cqe_pa, &cqe, offsetof(NvmeCqe, status));
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    hv_phys_write(nv->m, cqe_pa + offsetof(NvmeCqe, status), &cqe.status, sizeof cqe.status);
 
     if (++cq->tail >= cq->size) {
         cq->tail = 0;
@@ -142,11 +170,13 @@ static void post_cqe(HvNvme *nv, HvNvmeSq *sq, uint16_t sqid, uint16_t cid, uint
 
     if (cq->ien) {
         cq->irq_pending = 1;
+        hv_dev_lock(nv->m);
         if (hv_pci_msix_enabled(&nv->pci)) {
             hv_pci_msix_notify(&nv->pci, cq->irq_vec);
         } else {
-            nvme_update_intx(nv);
+            nvme_update_intx_locked(nv);
         }
+        hv_dev_unlock(nv->m);
     }
 }
 
@@ -534,7 +564,9 @@ static void drain_sq(HvNvme *nv, uint16_t qid) {
     while (sq->head != sq->tail && guard++ < 4096) {
         NvmeCmd cmd;
         uint64_t cmd_pa = sq->pa + (uint64_t)sq->head * 64u;
-        if (hv_phys_read(nv->m, cmd_pa, &cmd, 64) != 0) break;
+        const uint8_t *entry = dma_ram(nv, cmd_pa, sizeof cmd, 0);
+        if (!entry) break;
+        memcpy(&cmd, entry, sizeof cmd);
         if (++sq->head >= sq->size) sq->head = 0;
         if (qid == 0) process_admin_cmd(nv, sq, &cmd);
         else process_io_cmd(nv, sq, qid, &cmd);
@@ -691,6 +723,7 @@ HvNvme *hv_nvme_create(HvMachine *m, HvPcie *bus, HvDisk *disk, const char *seri
     hv_pci_add_pcie_cap(&nv->pci, 0x80);
     hv_pci_add_msix(&nv->pci, 0x40, 0, 0x2000, 0x3000, HV_NVME_MAX_QUEUES);
     nv->pci.opaque = nv;
+    nv->pci.independent_mmio = 1;
     nv->pci.bar_read = nvme_bar_read;
     nv->pci.bar_write = nvme_bar_write;
     if (hv_pcie_attach(bus, &nv->pci) < 0) {

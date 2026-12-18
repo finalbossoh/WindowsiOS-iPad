@@ -1,24 +1,59 @@
 <div align="center">
 
-# WindowsiOS
+# WindowsiOS for iPad
 
-**Full Microsoft Windows 11 24H2 ARM64 running at near-native JIT speed on non-jailbroken modern iOS.**  
-*Verified end-to-end on the foldable **iPhone Duo** (`iPhone19,4` · Apple A20 Pro · iOS 27 TXM) — without `Hypervisor.framework`.*
+**Apple Silicon iPad에서 Windows 11 ARM64를 실행하는 ARM64 JIT 가상 머신**
 
+*Windows 11 on iPadOS with ARM64 binary translation, Metal graphics and configurable guest memory.*
+
+[![Xcode Build](https://github.com/finalbossoh/WindowsiOS-iPad/actions/workflows/ipad-build.yml/badge.svg?branch=main)](https://github.com/finalbossoh/WindowsiOS-iPad/actions/workflows/ipad-build.yml)
 [![License: GPL v2+](https://img.shields.io/badge/License-GPL--2.0--or--later-blue.svg)](LICENSE)
-[![Guest OS](https://img.shields.io/badge/Guest-Windows_11_24H2_ARM64_(Build_26100)-0078D4.svg)](#visual-showcase)
-[![Engine](https://img.shields.io/badge/Engine-ARM64→ARM64_TXM_JIT_%2B_4KB_ASID_MMU-10B981.svg)](#what-was-original--hard--built-here-with-gemini-4-carbon)
-[![Built With](https://img.shields.io/badge/Built_With-Gemini_4_Carbon-7C3AED.svg)](#what-was-original--hard--built-here-with-gemini-4-carbon)
+[![Guest OS](https://img.shields.io/badge/Guest-Windows_11_ARM64-0078D4.svg)](#ipad-기능)
+[![Metal](https://img.shields.io/badge/Graphics-Metal_%2B_D3D11_experimental-10B981.svg)](docs/ipad-metal-storage.md#windows에서-그래픽-가속-확인)
+
+[**최신 Xcode 빌드 / IPA**](https://github.com/finalbossoh/WindowsiOS-iPad/actions/workflows/ipad-build.yml) ·
+[설치 및 복구 안내](docs/ipad-metal-storage.md) ·
+[원본 프로젝트](https://github.com/ammaarreshi/WindowsiOS)
 
 </div>
 
-## iPad 포크
+## iPad 기능
 
-이 포크에서는 iPad에서 게스트 RAM을 2~16GiB로 설정할 수 있습니다. 기본값은 4GiB이며, 필요할 때 앱 전용 임시 파일을 RAM에 매핑합니다. Windows 11 ARM64의 실험적 Direct3D 11 경로는 VirtIO GPU, Neptune 및 DXMT를 거쳐 iPad의 Metal에서 실행하도록 연결했습니다. [iPad 빌드, 드라이버 설치 및 확인](docs/ipad-metal-storage.md)
+| 기능 | 지원 내용 |
+| --- | --- |
+| CPU | ARM64→ARM64 JIT, 2~8 vCPU (기기별 가용 코어에 따라 제한), Apple SoC 모델 감지 및 Windows 프로세서 정보 제공 |
+| GPU | Metal 화면 합성, 실험적 VirtIO GPU / Direct3D 11 가속, 네이티브 텍스처 공유 |
+| RAM | 2~16GiB 게스트 RAM, 실제 메모리와 iPad 저장소를 사용하는 자동·하이브리드 모드 |
+| 디스크 | 기본 NVMe, 별도 게임 디스크, USB SSD·외장 폴더 공유 및 외장 가상 NVMe |
+| 입력·화면 | Bluetooth 키보드, 마우스, 터치, 전체 화면, UI 숨김 |
+| 복구 | 기본 그래픽으로 부팅, 로그인 지연·Explorer·작업 표시줄 복구 도구, 시스템 디스크 확장 |
+
+부팅 시 JIT 변환 캐시와 메모리 주소 변환을 재사용하며 디스크에서 게스트 RAM으로의 직접 전송을 지원합니다. NVMe 작업이 다른 PCI 장치의 명령 처리를 막지 않도록 컨트롤러별 잠금을 사용합니다. Direct3D 초기화와 Windows 로그인 복구를 계속 검증하고 있습니다.
+
+## 시작하기
+
+1. [Actions](https://github.com/finalbossoh/WindowsiOS-iPad/actions/workflows/ipad-build.yml)의 최신 성공 실행에서 **WindowsiOS-iPad** 아티팩트를 다운로드합니다. 개발 서명으로 IPA를 설치합니다.
+2. 파일 앱에서 `Machines/Win11`에 UEFI 파일과 준비된 Windows 11 ARM64 디스크를 넣고 JIT를 활성화합니다. [디스크 준비 방법](docs/ipad-metal-storage.md#빌드)
+3. 앱의 **Fast desktop settings**로 부팅을 시작합니다. 기본값은 4 vCPU 및 4GiB RAM입니다.
+4. 기본 그래픽에서 바탕 화면이 열리면 Windows를 정상 종료한 다음 **Direct3D 11 (experimental)**을 켜고 부팅합니다. WINIOSHELP의 `Install-GPU.cmd`로 드라이버를 설치합니다. 로그인 후 화면이 전환되지 않으면 [복구 절차](docs/ipad-metal-storage.md)를 사용합니다.
+
+## Windows 프로세서 정보
+
+iPad의 실제 SoC 이름(예: **Apple M4**)을 감지해 SMBIOS의 프로세서 정보를 제공합니다. Windows PowerShell에서 이름과 할당된 가상 코어 수를 확인할 수 있습니다.
+
+```powershell
+Get-CimInstance Win32_Processor | Select-Object Name, Manufacturer, NumberOfCores, NumberOfLogicalProcessors
+```
+
+ARM64 JIT 엔진은 Windows와 호환되는 가상 CPU 아키텍처와 명령어 기능을 제공합니다. 코어 수는 게스트 설정에 따르며 CPU 주파수는 운영체제에서 제공할 때 기록합니다. [Microsoft Win32_Processor](https://learn.microsoft.com/en-us/windows/win32/cimwin32prov/win32-processor)
+
+GitHub Actions에서 CPU, 그래픽, RAM, NVMe 및 펌웨어 테스트와 arm64 Xcode Release 빌드를 실행합니다. 실제 iPad의 최신 부팅 시간, Direct3D 드라이버 및 3D 성능 수치는 실기기 검증 후 기록합니다.
 
 ---
 
 ## Visual Showcase
+
+원본 WindowsiOS 프로젝트의 iPhone 및 macOS 실행 화면입니다.
 
 <table>
   <tr>

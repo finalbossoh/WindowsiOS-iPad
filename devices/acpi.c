@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "acpi.h"
+#include "sysreg.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -710,7 +711,8 @@ static size_t build_iort(Buf *tabs) {
     return start;
 }
 
-static void build_smbios(HvFwCfg *fw, int ncpus, uint64_t ram_size) {
+static void build_smbios(HvFwCfg *fw, int ncpus, uint64_t ram_size,
+                         const WinCpuIdentity *identity) {
     Buf t = {0};
 
     /* Type 1: System Information (len 27) */
@@ -771,12 +773,12 @@ static void build_smbios(HvFwCfg *fw, int ncpus, uint64_t ram_size) {
         b_u8(&t, 3);
         b_u8(&t, 0xfe);
         b_u8(&t, 2);
-        b_u64(&t, 0x414fd0b1ULL);
+        b_u64(&t, HV_GUEST_MIDR);
         b_u8(&t, 3);
         b_u8(&t, 0x8b);
-        b_u16(&t, 100U);
-        b_u16(&t, 4000U);
-        b_u16(&t, 3600U);
+        b_u16(&t, 0); /* No external clock is exposed. */
+        b_u16(&t, identity->max_mhz);
+        b_u16(&t, identity->current_mhz);
         b_u8(&t, 0x41);
         b_u8(&t, 1);
         b_u16(&t, 0xffffU);
@@ -791,8 +793,8 @@ static void build_smbios(HvFwCfg *fw, int ncpus, uint64_t ram_size) {
         b_u16(&t, 0x0004U);
         b_u16(&t, 0x0101U);
         b_put(&t, "SOC0\0", 5);
-        b_put(&t, "Apple / ARM\0", 12);
-        b_put(&t, "Apple A20 Pro (WindowsiOS JIT)\0", 31);
+        b_put(&t, "Apple Inc.", sizeof "Apple Inc.");
+        b_put(&t, identity->brand, strlen(identity->brand) + 1);
         b_u8(&t, 0);
     }
 
@@ -890,7 +892,9 @@ static void build_smbios(HvFwCfg *fw, int ncpus, uint64_t ram_size) {
     free(t.buf);
 }
 
-void hv_acpi_build_and_register(HvFwCfg *fw, int ncpus, uint64_t ram_size, int spi_msi_base, int spi_msi_count) {
+void hv_acpi_build_and_register(HvFwCfg *fw, int ncpus, uint64_t ram_size,
+                                int spi_msi_base, int spi_msi_count,
+                                const WinCpuIdentity *identity) {
     Buf tabs = {0};
     Loader ldr = {0};
 
@@ -973,7 +977,7 @@ void hv_acpi_build_and_register(HvFwCfg *fw, int ncpus, uint64_t ram_size, int s
     hv_fw_cfg_add_file(fw, "etc/boot-fail-wait", &boot_fail_wait, 4);
     hv_fw_cfg_add_file(fw, "etc/table-loader", ldr.buf.buf, ldr.buf.len);
 
-    build_smbios(fw, ncpus, ram_size);
+    build_smbios(fw, ncpus, ram_size, identity);
 
     free(tabs.buf);
     free(ldr.buf.buf);

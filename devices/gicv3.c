@@ -51,8 +51,11 @@ static int target_of(HvGic *g, int i) {
 static int lpi_prop_read(HvGic *g, int c, int intid, uint8_t *out_prio) {
     uint64_t prop_pa = g->cpu[c].propbaser & 0x000ffffffffff000ULL;
     if (!prop_pa || intid < HV_GIC_LPI_BASE || intid >= HV_GIC_LPI_BASE + HV_GIC_MAX_LPIS) return 0;
-    uint8_t prop = 0;
-    if (hv_phys_read(g->m, prop_pa + (uint64_t)(intid - HV_GIC_LPI_BASE), &prop, 1) != 0) return 0;
+    /* The LPI property table lives in guest RAM. Do not enter a PCI BAR while
+     * holding the GIC lock if it is programmed with an invalid address. */
+    const uint8_t *entry = hv_phys_ptr(g->m, prop_pa + (uint64_t)(intid - HV_GIC_LPI_BASE), 1);
+    if (!entry) return 0;
+    uint8_t prop = *entry;
     if (!(prop & 1u)) return 0;
     *out_prio = (uint8_t)(prop & 0xfcu);
     return 1;

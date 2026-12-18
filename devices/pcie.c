@@ -285,21 +285,38 @@ static int msix_bar_access(HvPciDev *d, int bar, uint64_t boff, uint64_t *val, u
 
 static uint64_t dispatch_bar_read(HvPcie *p, uint64_t pa, unsigned size) {
     int bar;
-    uint64_t boff, v = 0;
+    uint64_t boff, v = ~0ull;
+    hv_dev_lock(p->m);
     HvPciDev *d = bar_lookup(p, pa, &bar, &boff);
-    if (!d) return ~0ull;
-    if (msix_bar_access(d, bar, boff, &v, size, 0)) return v;
-    if (!d->bar_read) return ~0ull;
-    return d->bar_read(d, bar, boff, size);
+    if (d && !msix_bar_access(d, bar, boff, &v, size, 0) && d->bar_read) {
+        if (d->independent_mmio) {
+            /* Device DMA and MSI writes must not re-enter a controller while
+             * holding the shared PCI lock. Top-level CPU MMIO can release it. */
+            int nested = hv_dev_lock_depth > 1;
+            hv_dev_unlock(p->m);
+            return nested ? ~0ull : d->bar_read(d, bar, boff, size);
+        }
+        v = d->bar_read(d, bar, boff, size);
+    }
+    hv_dev_unlock(p->m);
+    return v;
 }
 
 static void dispatch_bar_write(HvPcie *p, uint64_t pa, uint64_t v, unsigned size) {
     int bar;
     uint64_t boff;
+    hv_dev_lock(p->m);
     HvPciDev *d = bar_lookup(p, pa, &bar, &boff);
-    if (!d) return;
-    if (msix_bar_access(d, bar, boff, &v, size, 1)) return;
-    if (d->bar_write) d->bar_write(d, bar, boff, v, size);
+    if (d && !msix_bar_access(d, bar, boff, &v, size, 1) && d->bar_write) {
+        if (d->independent_mmio) {
+            int nested = hv_dev_lock_depth > 1;
+            hv_dev_unlock(p->m);
+            if (!nested) d->bar_write(d, bar, boff, v, size);
+            return;
+        }
+        d->bar_write(d, bar, boff, v, size);
+    }
+    hv_dev_unlock(p->m);
 }
 
 static uint64_t window_read(void *opaque, uint64_t off, unsigned size) {
@@ -346,7 +363,9 @@ int hv_pcie_attach(HvPcie *p, HvPciDev *d) {
 void hv_pcie_add_high_mmio(HvPcie *p, uint64_t high_pa, uint64_t high_size) {
     p->high_mmio_base = high_pa;
     p->high_mmio_size = high_size;
-    hv_machine_add_mmio(p->m, high_pa, high_size, p, high_window_read, high_window_write, "pcie-high-mmio");
+    if (hv_machine_add_mmio(p->m, high_pa, high_size, p, high_window_read, high_window_write,
+                            "pcie-high-mmio") == 0)
+        p->m->mmio[p->m->nmmio - 1].self_locked = 1;
 }
 
 void hv_pcie_add_pio(HvPcie *p, uint64_t pio_pa, uint64_t pio_size) {
@@ -397,6 +416,8 @@ HvPcie *hv_pcie_create(HvMachine *m, HvGic *gic, uint64_t ecam_pa, uint64_t ecam
     p->bridge.config[0x3d] = 0; /* host bridge has no INTx pin */
     hv_pcie_attach(p, &p->bridge);
     hv_machine_add_mmio(m, ecam_pa, ecam_size, p, ecam_read, ecam_write, "pcie-ecam");
-    hv_machine_add_mmio(m, mmio_pa, mmio_size, p, window_read, window_write, "pcie-mmio");
+    if (hv_machine_add_mmio(m, mmio_pa, mmio_size, p, window_read, window_write,
+                            "pcie-mmio") == 0)
+        m->mmio[m->nmmio - 1].self_locked = 1;
     return p;
 }

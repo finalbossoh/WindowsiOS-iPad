@@ -52,6 +52,16 @@ VirtIO GPU가 PCI 구성 및 큐별 MSI-X 벡터 설정을 지원합니다. WDDM
 
 Windows 시스템 드라이브와 별도로 게임을 저장하려면 `windows-games.hvsparse` 또는 `windows-games.img`를 `Machines/Win11`에 둡니다. 앱은 다음 부팅에 아카이브를 가상 디스크로 풀어 쓰기 가능한 보조 NVMe로 연결합니다. 게임 설치 중 늘어나는 데이터만큼 iPad의 물리 저장 공간도 필요합니다. 초기화된 Games 이미지에 도구가 포함되어 있으면 Games 드라이브의 **DisplaySetup**에서도 실행할 수 있습니다.
 
+## Windows에서 CPU 정보 확인
+
+iPadOS의 CPU 브랜드 정보와 기기 식별자로 Apple SoC 모델을 확인하여 가상 펌웨어의 SMBIOS Processor Information에 입력합니다. Windows PowerShell에서는 다음 명령으로 이름, 제조사, 가상 코어 수를 읽을 수 있습니다.
+
+```powershell
+Get-CimInstance Win32_Processor | Select-Object Name, Manufacturer, NumberOfCores, NumberOfLogicalProcessors, MaxClockSpeed
+```
+
+예를 들어 M4 iPad Pro는 `Apple M4`로 제공됩니다. 앱의 `boot_status.txt`에는 `host_processor`와 `host_model`이 기록됩니다. 코어 수는 VM에 할당한 수이고, 확인할 수 없는 CPU 주파수는 0으로 제공합니다. ARM64 JIT의 호환 MIDR 및 명령어 특성은 가상 하드웨어 규격을 따릅니다. [Microsoft Win32_Processor](https://learn.microsoft.com/en-us/windows/win32/cimwin32prov/win32-processor) · [Apple iPad 기기 식별자](https://appledb.dev/device-selection/iPads.html)
+
 ## 외장 저장 장치 연결
 
 1. iPad에 USB SSD 또는 외장 디스크를 연결하고 앱의 **External Storage → Choose folder**에서 사용할 폴더를 선택합니다. Windows 브라우저의 `http://10.0.2.4/.henge/external/` 또는 **Open files in Windows**에서 기존 파일을 열거나 다운로드하고 파일을 업로드할 수 있습니다.
@@ -71,6 +81,8 @@ Metal은 VirtIO 화면 또는 커서의 상태가 바뀌거나 표시 영역이 
 VirtIO GPU의 명령, 펜스 및 리셋은 iPad에서 전용 렌더러 스레드가 처리합니다. 큐 알림이나 비동기 펜스 완료 시 스레드를 깨우고, 처리가 끝난 큐의 인터럽트를 묶어 전달합니다. CPU에서 복사하는 VirtIO 화면은 지원되는 경우 Metal 텍스처의 공유 버퍼에 직접 써서 중간 복사를 줄입니다.
 
 iPad용 화면 셰이더는 Xcode 빌드 중에 컴파일합니다. 2D 화면은 변경된 영역만 공유 버퍼로 복사하고, 포인터가 이동하면 커서 텍스처를 재사용합니다. Windows가 부팅 디스크를 읽을 때 NVMe는 검증된 RAM 영역에 데이터를 직접 읽어 들입니다. [Metal 셰이더 라이브러리](https://developer.apple.com/documentation/metal/shader-libraries)
+
+NVMe는 컨트롤러별로 명령을 동기화하며 PCI 공유 잠금은 BAR 주소 해석과 인터럽트 전달에 사용합니다. 디스크 읽기·쓰기·동기화 중에도 다른 PCI 장치가 실행될 수 있습니다. PRP 목록은 RAM 페이지에서 연속으로 읽어 주소 조회를 줄입니다. 호스트 테스트는 디스크 쓰기를 의도적으로 지연시킨 상태에서도 다른 PCI BAR에 접근할 수 있고 해당 NVMe 쓰기의 완료 상태가 정상임을 확인합니다.
 
 iPad는 기본적으로 Metal 출력의 긴 변을 최대 1920픽셀로 제한해 전체 화면 합성 부담을 줄입니다. Windows 안에서 선택한 해상도는 그대로 적용됩니다. 앱에서 **Display & Recovery → Native iPad Resolution**을 켜면 iPad의 전체 해상도를 사용합니다.
 

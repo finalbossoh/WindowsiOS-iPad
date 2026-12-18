@@ -34,7 +34,7 @@ typedef struct HvMmio {
     uint64_t (*read)(void *opaque, uint64_t off, unsigned size);
     void (*write)(void *opaque, uint64_t off, uint64_t val, unsigned size);
     const char *name;
-    int self_locked;     /* the device takes its own lock (the GIC): no device lock around it */
+    int self_locked;     /* the callback manages its own synchronization */
 } HvMmio;
 
 typedef struct HvBlock {
@@ -354,8 +354,13 @@ void hv_cpu_reset(HvCpu *cpu, HvMachine *m); /* CPU 0 */
 void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index);
 /* The CPU this thread runs (NULL outside the dispatcher: tests, devices). */
 extern __thread HvCpu *hv_self;
+extern __thread unsigned hv_dev_lock_depth;
 void hv_dev_lock(HvMachine *m);
-static inline int hv_dev_try_lock(HvMachine *m) { return pthread_mutex_trylock(&m->dev_mu) == 0; }
+static inline int hv_dev_try_lock(HvMachine *m) {
+    if (pthread_mutex_trylock(&m->dev_mu) != 0) return 0;
+    hv_dev_lock_depth++;
+    return 1;
+}
 void hv_dev_unlock(HvMachine *m);
 /* Ask another CPU to apply a TLBI (or HV_REQ_* work); returns the sequence to wait for. */
 uint64_t hv_cpu_post_tlbi(HvCpu *target, uint32_t op1, uint32_t crn, uint32_t crm, uint32_t op2, uint64_t xt);

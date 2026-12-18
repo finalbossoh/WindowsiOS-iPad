@@ -111,11 +111,13 @@ static int init_rest(HvMachine *m, int cpu_capacity) {
 }
 
 __thread HvCpu *hv_self;
+__thread unsigned hv_dev_lock_depth;
 
 void hv_dev_lock(HvMachine *m) {
     if (hv_dev_try_lock(m)) return;
     uint64_t t0 = m->stats_interval ? mach_absolute_time() : 0;
     pthread_mutex_lock(&m->dev_mu);
+    hv_dev_lock_depth++;
     if (m->stats_interval) {
         m->stats.dev_waits++;
         m->stats.dev_wait_ticks += mach_absolute_time() - t0;
@@ -123,6 +125,7 @@ void hv_dev_lock(HvMachine *m) {
 }
 
 void hv_dev_unlock(HvMachine *m) {
+    hv_dev_lock_depth--;
     pthread_mutex_unlock(&m->dev_mu);
 }
 

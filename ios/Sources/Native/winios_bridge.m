@@ -2,6 +2,7 @@
 #import "winios_bridge.h"
 
 #include "hvsparse.h"
+#include "cpu_identity.h"
 #include "guest_cpu.h"
 #include "share.h"
 #include "winios_jit.h"
@@ -51,6 +52,7 @@ static BOOL regularFileAtPath(NSString *path, unsigned long long minBytes) {
     CFAbsoluteTime _bootStartTime;
     uint64_t _configuredRamMB;
     int _configuredCPUs;
+    WinCpuIdentity _hostProcessor;
     CAMetalLayer *__weak _pendingLayer;
     uint64_t _diagTickCount;
     uint64_t _lastScreenshotFrames;
@@ -121,6 +123,7 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
 - (instancetype)init {
     if ((self = [super init])) {
         _bootStatus = kReadyToBoot;
+        win_cpu_identity_detect(&_hostProcessor);
         atomic_init(&_vmRunning, false);
         _metricsLock = OS_UNFAIR_LOCK_INIT;
         _screenSizePts = CGSizeZero;
@@ -830,6 +833,8 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         @"jit_live: %@\n"
         @"jit_status: %@\n"
         @"uptime_sec: %.1f\n"
+        @"host_processor: %s\n"
+        @"host_model: %s\n"
         @"cpus: %d\n"
         @"ram_mb: %llu\n"
         @"ram_physical_mb: %llu\n"
@@ -860,6 +865,8 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         self.isJITLive ? @"true" : @"false",
         self.jitStatusText ?: @"",
         uptime,
+        _hostProcessor.brand,
+        _hostProcessor.model,
         _configuredCPUs,
         _configuredRamMB,
         (unsigned long long)(hv_winvm_physical_ram_bytes() >> 20),

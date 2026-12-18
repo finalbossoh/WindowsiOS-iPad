@@ -12,6 +12,7 @@
 static HvMachine machine;
 static HvCpu cpus[2];
 __thread HvCpu *hv_self;
+__thread unsigned hv_dev_lock_depth;
 static atomic_uint wake_notifications;
 static uint8_t ram[1u << 20];
 static int irq_level, dma_writes;
@@ -23,6 +24,15 @@ typedef struct {
 } Window;
 static Window windows[8];
 static unsigned nwindow;
+void hv_dev_lock(HvMachine *m) {
+    assert(pthread_mutex_lock(&m->dev_mu) == 0);
+    hv_dev_lock_depth++;
+}
+void hv_dev_unlock(HvMachine *m) {
+    assert(hv_dev_lock_depth);
+    hv_dev_lock_depth--;
+    assert(pthread_mutex_unlock(&m->dev_mu) == 0);
+}
 void hv_machine_wake(HvMachine *m) {
     assert(m == &machine);
     atomic_fetch_add(&wake_notifications, 1);
@@ -42,10 +52,9 @@ void hv_dma_written(HvMachine *m, uint64_t pa, uint64_t bytes) {
 int hv_machine_add_mmio(HvMachine *m, uint64_t base, uint64_t size, void *cookie,
                         uint64_t (*read)(void *, uint64_t, unsigned),
                         void (*write)(void *, uint64_t, uint64_t, unsigned), const char *name) {
-    (void)m;
-    (void)name;
     assert(nwindow < 8);
     windows[nwindow++] = (Window){base, size, cookie, read, write};
+    m->mmio[m->nmmio++] = (HvMmio){base, size, cookie, read, write, name, 0};
     return 0;
 }
 void hv_gicv3_set_irq(HvGic *g, int id, int level) {
@@ -472,6 +481,11 @@ static void test_coalesced_scanout(HvVirtioGpu *g) {
     fake.delayed = 0;
 }
 int main(void) {
+    pthread_mutexattr_t attr;
+    assert(pthread_mutexattr_init(&attr) == 0);
+    assert(pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE) == 0);
+    assert(pthread_mutex_init(&machine.dev_mu, &attr) == 0);
+    pthread_mutexattr_destroy(&attr);
     hv_self = machine.cpu = &cpus[0];
     machine.nram = 1;
     machine.ram[0] = (HvRam){.pa = WINVIRT_RAM_PA, .size = sizeof ram, .host = ram};

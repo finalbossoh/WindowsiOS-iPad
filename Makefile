@@ -15,7 +15,7 @@ DEV = $(B)/acpi.o $(B)/fb_display.o $(B)/fb_metal.o $(B)/fdt.o $(B)/fw_cfg.o $(B
       $(B)/nvme.o $(B)/pcie.o $(B)/pflash.o $(B)/pl011.o $(B)/pl031.o $(B)/pl061.o $(B)/timer.o \
       $(B)/virtio.o $(B)/virtio_blk.o $(B)/virtio_gpu.o $(B)/virtio_input.o $(B)/virtio_net.o $(B)/virtio_snd.o \
       $(B)/winvirt.o $(B)/xhci.o
-WINDOWS = $(B)/framebuffer.o $(B)/gpu_backend.o $(B)/ram_backing.o
+WINDOWS = $(B)/cpu_identity.o $(B)/framebuffer.o $(B)/gpu_backend.o $(B)/ram_backing.o
 
 VM_HOST = $(B)/winvm.o $(B)/net_slirp.o $(B)/share.o $(B)/audio_mac.o $(B)/hvsparse.o
 
@@ -86,17 +86,23 @@ $(B)/test_windows_nvme: $(NVME_TEST_SRC) devices/*.h core/*.h host/disk.h | $(B)
 $(B)/test_windows_cpu: tests/test_windows_cpu.c core/mmu.c core/*.h host/jit_region.h windows/guest_cpu.h | $(B)
 	$(CC) $(CFLAGS) -std=gnu11 tests/test_windows_cpu.c core/mmu.c -o $@
 
+FIRMWARE_TEST_SRC = tests/test_windows_firmware.c devices/acpi.c windows/cpu_identity.c
+
+$(B)/test_windows_firmware: $(FIRMWARE_TEST_SRC) devices/*.h core/*.h windows/cpu_identity.h | $(B)
+	$(CC) $(CFLAGS) -std=gnu11 $(FIRMWARE_TEST_SRC) -o $@
+
 ifeq ($(shell uname -s),Darwin)
 SHARE_TEST = $(B)/test_windows_share
 $(B)/test_windows_share: tests/test_windows_share.c host/share.c host/share.h host/net_slirp.h | $(B)
 	$(CC) $(CFLAGS) -std=gnu11 -pthread tests/test_windows_share.c -o $@
 endif
 
-test-ipad: $(B)/test_windows_cpu $(B)/test_windows_gpu $(B)/test_windows_ram_mapping $(B)/test_windows_nvme $(SHARE_TEST)
+test-ipad: $(B)/test_windows_cpu $(B)/test_windows_gpu $(B)/test_windows_ram_mapping $(B)/test_windows_nvme $(B)/test_windows_firmware $(SHARE_TEST)
 	$(B)/test_windows_cpu
 	$(B)/test_windows_gpu
 	$(B)/test_windows_ram_mapping
 	$(B)/test_windows_nvme
+	$(B)/test_windows_firmware
 ifneq ($(SHARE_TEST),)
 	$(SHARE_TEST)
 endif

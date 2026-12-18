@@ -8,6 +8,9 @@
 #include <string.h>
 
 #define RAM_BASE UINT64_C(0x40000000)
+#define ECAM_BASE UINT64_C(0x4010000000)
+#define MMIO_BASE UINT64_C(0x10000000)
+#define HIGH_BASE UINT64_C(0x8000000000)
 static uint8_t memory[64u << 10];
 static uint8_t code_pages[sizeof memory / (1 << HV_TLB_PAGE_BITS)];
 static uint8_t image[1u << 20];
@@ -18,6 +21,22 @@ static uint32_t io_flags;
 static const void *last_write_source;
 static int read_spans, write_spans, dma_writes;
 static uint64_t dma_bytes;
+static unsigned msi_count;
+__thread unsigned hv_dev_lock_depth;
+static pthread_mutex_t io_gate = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t io_condition = PTHREAD_COND_INITIALIZER;
+static int hold_disk, in_disk;
+
+void hv_dev_lock(HvMachine *m) {
+    assert(pthread_mutex_lock(&m->dev_mu) == 0);
+    hv_dev_lock_depth++;
+}
+
+void hv_dev_unlock(HvMachine *m) {
+    assert(hv_dev_lock_depth);
+    hv_dev_lock_depth--;
+    assert(pthread_mutex_unlock(&m->dev_mu) == 0);
+}
 
 HvRam *hv_ram_lookup(HvMachine *m, uint64_t pa) {
     return pa - m->ram[0].pa < m->ram[0].size ? &m->ram[0] : NULL;
@@ -61,6 +80,14 @@ void hv_dma_written(HvMachine *m, uint64_t pa, uint64_t len) {
 
 int hv_disk_write(HvDisk *disk, uint64_t off, const void *buf, uint64_t len) {
     assert(off <= disk->size && len <= disk->size - off);
+    if (hold_disk) {
+        assert(!hv_dev_lock_depth);
+        pthread_mutex_lock(&io_gate);
+        in_disk = 1;
+        pthread_cond_signal(&io_condition);
+        while (hold_disk) pthread_cond_wait(&io_condition, &io_gate);
+        pthread_mutex_unlock(&io_gate);
+    }
     writes++;
     last_write_source = buf;
     memcpy(image + off, buf, len);
@@ -81,27 +108,37 @@ int hv_disk_flush(HvDisk *disk) { (void)disk; flushes++; return flush_error; }
 int hv_machine_add_mmio(HvMachine *m, uint64_t pa, uint64_t size, void *opaque,
                         uint64_t (*read)(void *, uint64_t, unsigned),
                         void (*write)(void *, uint64_t, uint64_t, unsigned), const char *name) {
-    (void)m; (void)pa; (void)size; (void)opaque; (void)read; (void)write; (void)name;
+    m->mmio[m->nmmio++] = (HvMmio){pa, size, opaque, read, write, name, 0};
     return 0;
 }
 
 void hv_gicv3_set_irq(HvGic *g, int irq, int level) { (void)g; (void)irq; (void)level; }
-void hv_gicv3_pend(HvGic *g, int irq) { (void)g; (void)irq; }
+void hv_gicv3_pend(HvGic *g, int irq) {
+    (void)g;
+    assert(irq == 83 && hv_dev_lock_depth);
+    msi_count++;
+}
 void hv_gicv3_its_msi(HvGicIts *its, uint32_t device, uint32_t event) {
     (void)its; (void)device; (void)event;
 }
 
-static unsigned submit(HvNvme *nv, uint8_t opcode, uint64_t lba, uint32_t bytes,
-                       uint64_t prp1, uint64_t prp2) {
-    uint16_t entry = nv->sq[1].tail;
+static void prepare_command(uint16_t entry, uint8_t opcode, uint64_t lba, uint32_t bytes,
+                            uint64_t prp1, uint64_t prp2) {
     uint8_t *command = memory + entry * 64;
     uint32_t nsid = 1, nlb = (bytes / 512 - 1) | io_flags;
+    memset(command, 0, 64);
     command[0] = opcode;
     memcpy(command + 4, &nsid, sizeof nsid);
     memcpy(command + 24, &prp1, sizeof prp1);
     memcpy(command + 32, &prp2, sizeof prp2);
     memcpy(command + 40, &lba, sizeof lba);
     memcpy(command + 48, &nlb, sizeof nlb);
+}
+
+static unsigned submit(HvNvme *nv, uint8_t opcode, uint64_t lba, uint32_t bytes,
+                       uint64_t prp1, uint64_t prp2) {
+    uint16_t entry = nv->sq[1].tail;
+    prepare_command(entry, opcode, lba, bytes, prp1, prp2);
     uint16_t completion = nv->cq[1].tail;
     nv->pci.bar_write(&nv->pci, 0, 0x1008, (entry + 1) % nv->sq[1].size, 4);
     assert(nv->cq[1].tail == (completion + 1) % nv->cq[1].size);
@@ -110,12 +147,107 @@ static unsigned submit(HvNvme *nv, uint8_t opcode, uint64_t lba, uint32_t bytes,
     return status >> 1;
 }
 
+static uint64_t other_bar_read(HvPciDev *dev, int bar, uint64_t off, unsigned size) {
+    assert(hv_dev_lock_depth && bar == 0 && off == 0 && size == 4);
+    (void)dev;
+    return 0x12345678u;
+}
+
+typedef struct Doorbell {
+    HvMmio *window;
+    uint16_t tail;
+} Doorbell;
+
+static void *ring_doorbell(void *opaque) {
+    Doorbell *doorbell = opaque;
+    HvMmio *window = doorbell->window;
+    window->write(window->opaque, 0x1008, doorbell->tail, 4);
+    assert(!hv_dev_lock_depth);
+    return NULL;
+}
+
+static void test_independent_mmio(HvNvme *nv, HvPcie *bus) {
+    HvMachine *m = nv->m;
+    HvMmio *ecam = &m->mmio[0];
+    HvMmio *window = &m->mmio[1];
+    HvMmio *high = &m->mmio[2];
+    assert(!ecam->self_locked && window->self_locked && high->self_locked);
+    uint64_t cfg = (uint64_t)nv->pci.slot << 15;
+    ecam->write(bus, cfg + 0x10, MMIO_BASE, 4);
+    ecam->write(bus, cfg + 0x14, 0, 4);
+    ecam->write(bus, cfg + 4, 6, 2);
+    assert(window->read(bus, 8, 4) == nv->vs);
+
+    /* Independent BAR decoding works in both PCI windows. */
+    ecam->write(bus, cfg + 0x10, 0, 4);
+    ecam->write(bus, cfg + 0x14, HIGH_BASE >> 32, 4);
+    assert(high->read(bus, 8, 4) == nv->vs);
+    ecam->write(bus, cfg + 0x10, MMIO_BASE, 4);
+    ecam->write(bus, cfg + 0x14, 0, 4);
+
+    HvPciDev other = {0};
+    hv_pci_init(&other, 0x1af4, 0x1050, 0x03000000, 0x1af4, 0x1100);
+    hv_pci_add_bar(&other, 0, 4096, 0);
+    other.bar_read = other_bar_read;
+    assert(hv_pcie_attach(bus, &other) >= 0);
+    uint64_t other_cfg = (uint64_t)other.slot << 15;
+    ecam->write(bus, other_cfg + 0x10, MMIO_BASE + 0x8000, 4);
+    ecam->write(bus, other_cfg + 4, 6, 2);
+
+    /* A PRP list must come from RAM, even when its address maps to PCI. */
+    assert(submit(nv, 1, 0, 12288, RAM_BASE + 0x4000, MMIO_BASE + 0x8000) == 4);
+    hv_pcie_set_msi_doorbell(bus, 0x08080040u);
+    nv->cq[1].ien = 1;
+    nv->cq[1].irq_vec = 1;
+    window->write(bus, 0x2010, 0x08080040u, 4);
+    window->write(bus, 0x2018, 83, 4);
+    ecam->write(bus, cfg + nv->pci.msix_cap + 2, 0x8000, 2);
+    uint16_t entry = nv->sq[1].tail;
+    uint16_t completion = nv->cq[1].tail;
+    prepare_command(entry, 1, 0, 512, RAM_BASE + 0x4000, 0);
+    Doorbell bell = {window, (uint16_t)((entry + 1) % nv->sq[1].size)};
+    hold_disk = 1;
+    pthread_t t;
+    assert(pthread_create(&t, NULL, ring_doorbell, &bell) == 0);
+    pthread_mutex_lock(&io_gate);
+    while (!in_disk) pthread_cond_wait(&io_condition, &io_gate);
+    pthread_mutex_unlock(&io_gate);
+
+    /* The disk is blocked. A different PCI device and its interrupt/config
+     * logic can still acquire the shared lock and make progress. */
+    assert(hv_dev_try_lock(m));
+    assert(window->read(bus, 0x8000, 4) == 0x12345678u);
+    assert(window->read(bus, 8, 4) == UINT64_MAX);
+    assert(window->read(bus, 0x200c, 4) == 1); /* MSI-X table still accessible */
+    hv_dev_unlock(m);
+    pthread_mutex_lock(&io_gate);
+    hold_disk = 0;
+    pthread_cond_signal(&io_condition);
+    pthread_mutex_unlock(&io_gate);
+    pthread_join(t, NULL);
+    assert(nv->cq[1].tail == (completion + 1) % nv->cq[1].size);
+    uint16_t status;
+    memcpy(&status, memory + 4096 + completion * 16 + 14, sizeof status);
+    assert(status >> 1 == 0);
+    assert(nv->pci.msix_pba == 2 && msi_count == 0);
+    window->write(bus, 0x201c, 0, 4);
+    assert(nv->pci.msix_pba == 0 && msi_count == 1);
+    bus->dev[other.slot] = NULL;
+}
+
 int main(void) {
     static HvMachine machine;
+    pthread_mutexattr_t attr;
+    assert(pthread_mutexattr_init(&attr) == 0);
+    assert(pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE) == 0);
+    assert(pthread_mutex_init(&machine.dev_mu, &attr) == 0);
+    pthread_mutexattr_destroy(&attr);
     machine.ram[0] = (HvRam){.pa = RAM_BASE, .size = sizeof memory, .host = memory, .code_pages = code_pages};
-    HvPcie bus = {0};
+    HvPcie *bus = hv_pcie_create(&machine, NULL, ECAM_BASE, 1u << 20, MMIO_BASE, 1u << 20, 35);
+    assert(bus);
+    hv_pcie_add_high_mmio(bus, HIGH_BASE, 1u << 20);
     HvDisk disk = {.size = sizeof image};
-    HvNvme *nv = hv_nvme_create(&machine, &bus, &disk, "NVME-TEST");
+    HvNvme *nv = hv_nvme_create(&machine, bus, &disk, "NVME-TEST");
     assert(nv);
     nv->csts = 1;
     nv->sq[1] = (HvNvmeSq){.pa = RAM_BASE, .size = 16, .cqid = 1, .valid = 1};
@@ -216,8 +348,12 @@ int main(void) {
     assert(submit(nv, 1, 0, 512, data_pa, 0) == 4 && flushes == 3);
     io_flags = 0;
     assert(submit(nv, 1, 0, 512, data_pa, 0) == 0 && flushes == 3);
+    test_independent_mmio(nv, bus);
+    int slot = nv->pci.slot;
     hv_nvme_destroy(nv);
-    assert(!bus.dev[0]);
-    puts("PASS: NVMe direct reads, chained PRPs, writes, batched zeroing, read-only media and external FUA");
+    assert(!bus->dev[slot]);
+    free(bus);
+    pthread_mutex_destroy(&machine.dev_mu);
+    puts("PASS: NVMe direct reads, chained PRPs, writes, zeroing, read-only media, external FUA and independent PCI I/O");
     return 0;
 }

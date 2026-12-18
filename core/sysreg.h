@@ -5,6 +5,9 @@
 
 #include "cpu.h"
 
+/* Compatible virtual MIDR. Keep firmware and the kernel's MRS view in sync. */
+#define HV_GUEST_MIDR UINT64_C(0x414fd0b1)
+
 /* MRS, MSR (register and immediate), and SYS (DC, IC, TLBI, AT).
    Each returns 1 if the block must leave. */
 int hv_sysreg_mrs(HvCpu *cpu, uint32_t insn, uint64_t pc);

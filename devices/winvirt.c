@@ -189,7 +189,11 @@ int hv_winvirt_create(HvWinVirt *b, HvMachine *m, HvCpu *cpu, int ncpus, uint64_
 
     b->fw_cfg = hv_fw_cfg_create(m, WINVIRT_FW_CFG_PA, (uint16_t)ncpus);
     b->fb = hv_fb_display_create(m, b->fw_cfg);
-    hv_acpi_build_and_register(b->fw_cfg, b->ncpus, ram_size, 0, 0);
+    WinCpuIdentity identity;
+    win_cpu_identity_detect(&identity);
+    fprintf(stderr, "winvirt: host CPU %s (%s), %d guest CPUs\n",
+            identity.brand, identity.model, b->ncpus);
+    hv_acpi_build_and_register(b->fw_cfg, b->ncpus, ram_size, 0, 0, &identity);
 
     /* 7. PCIe Root Complex (GPEX):
      *    Slot 0: Host Bridge (1b36:0008)

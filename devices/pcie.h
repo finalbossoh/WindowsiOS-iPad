@@ -28,6 +28,7 @@ typedef struct HvPciDev {
     uint64_t bar_size[6];     /* 0: no BAR; a 64-bit BAR's size sits in its low half */
     uint8_t bar64[6];
     int intx;                 /* current INTA level */
+    int independent_mmio;     /* BAR callbacks serialize their own device state */
     /* Optional MSI-X state */
     uint8_t msix_cap;         /* config offset of MSI-X cap (0: none) */
     int msix_bar;

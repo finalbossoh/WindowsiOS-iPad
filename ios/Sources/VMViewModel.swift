@@ -88,6 +88,15 @@ final class VMViewModel: ObservableObject {
     }
     let direct3DRuntimeInstalled = WinIOSBridge.shared.direct3DRuntimeInstalled
     @Published private(set) var guestGPUDriverReady = false
+    @Published private(set) var guestGPUSubmissions: UInt64 = 0
+    @Published private(set) var externalFolderName = ""
+    @Published private(set) var externalStorageStatus = ""
+    @Published private(set) var externalStorageAvailable = false
+    @Published private(set) var externalStorageBusy = false
+    @Published private(set) var externalDiskBytes: UInt64 = 0
+    @Published private(set) var externalDiskEnabled = false
+    @Published private(set) var externalDiskInUse = false
+    @Published private(set) var externalDiskStatus = 0
 
     @Published var usbKeyboardReady: Bool = false
     @Published var usbTabletReady: Bool = false
@@ -274,6 +283,17 @@ final class VMViewModel: ObservableObject {
         availableMemoryMB = b.availableMemoryMB
         runningGuestMemoryMB = b.runningGuestMemoryMB
         guestGPUDriverReady = b.guestGPUDriverReady
+        guestGPUSubmissions = b.guestGPUSubmissions
+        let external = b.externalStorage
+        externalFolderName = external.name
+        externalStorageStatus = external.status
+        externalStorageAvailable = external.available
+        externalStorageBusy = external.busy
+        externalDiskBytes = external.diskBytes
+        externalDiskEnabled = external.diskEnabled
+        externalDiskInUse = external.diskInUse
+        externalDiskStatus = b.externalDiskStatus
+        external.refreshAvailability()
         usbKeyboardReady = b.usbKeyboardReady
         usbTabletReady = b.usbTabletReady
         usbEventsDelivered = b.usbEventsDelivered
@@ -285,7 +305,8 @@ final class VMViewModel: ObservableObject {
         if !b.isJITLive && b.isDebuggerAttached {
             _ = b.tryAcquireJIT(true)
         }
-        guard !b.isVMRunning && !b.isStarting && !b.isUnpacking else { return }
+        guard !b.isVMRunning && !b.isStarting && !b.isUnpacking &&
+              !b.externalStorage.busy && !b.externalStorage.diskInUse else { return }
         let bootFilesReady = b.refreshBootFilesStatus()
         if b.isJITLive && !didAutoLaunchAttempt && bootFilesReady {
             didAutoLaunchAttempt = true
@@ -300,6 +321,49 @@ final class VMViewModel: ObservableObject {
             didAutoLaunchAttempt = true
         }
         syncFromBridge()
+    }
+
+    func selectExternalFolder(_ url: URL) {
+        WinIOSBridge.shared.externalStorage.selectFolder(url)
+        syncFromBridge()
+    }
+
+    func reconnectExternalStorage() {
+        WinIOSBridge.shared.externalStorage.reconnect()
+        syncFromBridge()
+    }
+
+    func disconnectExternalStorage() {
+        WinIOSBridge.shared.externalStorage.disconnect()
+        syncFromBridge()
+    }
+
+    func setExternalDiskEnabled(_ enabled: Bool) {
+        WinIOSBridge.shared.externalStorage.diskEnabled = enabled
+        syncFromBridge()
+    }
+
+    func prepareExternalDisk(gib: Int) {
+        WinIOSBridge.shared.externalStorage.prepareDisk(gib: gib)
+        syncFromBridge()
+    }
+
+    func openExternalFilesInWindows() {
+        guard isVMRunning && externalStorageAvailable else { return }
+        let bridge = WinIOSBridge.shared
+        bridge.sendKeyCombo(withModifiers: [NSNumber(value: 0xe3)], key: 0x15)
+        let url = Array("http://10.0.2.4/.henge/external/")
+        for (index, character) in (url + ["\n"]).enumerated() {
+            guard let (usage, shift) = MetalCanvasUIView.asciiToHID(character) else { continue }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.85 + Double(index) * 0.075) { [weak self] in
+                guard self?.isVMRunning == true else { return }
+                if shift {
+                    bridge.sendKeyCombo(withModifiers: [NSNumber(value: 0xe1)], key: usage)
+                } else {
+                    bridge.tapKeyHid(usage)
+                }
+            }
+        }
     }
 
     func waitForFirstFrame() async {

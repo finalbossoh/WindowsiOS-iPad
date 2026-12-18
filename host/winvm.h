@@ -32,6 +32,7 @@ typedef struct HvWinVmConfig {
     const char *gpu_frameworks;  /* Optional iOS Neptune/DXMT frameworks directory. */
     int disk1_writable;         /* Installer images remain read-only by default. */
     const char *tools_disk;     /* Optional bundled, read-only Windows recovery volume. */
+    const char *external_disk;  /* Optional raw image selected on removable storage. */
 } HvWinVmConfig;
 
 int hv_winvm_create(const HvWinVmConfig *cfg, char *err, size_t errlen);
@@ -44,6 +45,8 @@ int hv_winvm_uses_storage_ram(void);
 uint64_t hv_winvm_physical_ram_bytes(void);
 void hv_winvm_memory_pressure(void);
 int hv_winvm_metal_gpu_ready(void);
+/* 1: attached, 0: none requested, -1: unavailable or disconnected. */
+int hv_winvm_external_disk_status(void);
 /* 1 if sampled, 0 if inactive, -1 if the guest device lock is busy. */
 int hv_winvm_gpu_stats(HvVirtioGpuStats *stats);
 

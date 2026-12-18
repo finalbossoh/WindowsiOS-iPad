@@ -12,6 +12,8 @@
 #define HYBRID_HEADROOM (UINT64_C(1280) * 1048576)
 #define HYBRID_QUANTUM (UINT64_C(256) * 1048576)
 #define HYBRID_MAX_PHYSICAL (UINT64_C(2) << 30)
+#define HYBRID_HIGH_HEADROOM (UINT64_C(2) << 30)
+#define HYBRID_HIGH_PHYSICAL (UINT64_C(4) << 30)
 #define MAX_RAM ((uint64_t)WIN_RAM_MAX_MIB << 20)
 static int failure(char *e, size_t n, const char *why) {
     if (e && n)
@@ -191,6 +193,8 @@ int win_ram_open(WinRam *r, uint64_t bytes, uint64_t available, int mode, const 
     if (mode == WIN_RAM_AUTO && !fits && available > HYBRID_HEADROOM) {
         size_t physical = (size_t)((available - HYBRID_HEADROOM) & ~(HYBRID_QUANTUM - 1));
         if (physical > HYBRID_MAX_PHYSICAL) physical = HYBRID_MAX_PHYSICAL;
+        if (available >= HYBRID_HIGH_HEADROOM + HYBRID_HIGH_PHYSICAL)
+            physical = HYBRID_HIGH_PHYSICAL;
         if (physical && physical < r->size &&
             open_backed(r, physical, dir, freebytes, err, cap) == 0)
             return 0;

@@ -86,11 +86,20 @@ $(B)/test_windows_nvme: $(NVME_TEST_SRC) devices/*.h core/*.h host/disk.h | $(B)
 $(B)/test_windows_cpu: tests/test_windows_cpu.c core/mmu.c core/*.h host/jit_region.h windows/guest_cpu.h | $(B)
 	$(CC) $(CFLAGS) -std=gnu11 tests/test_windows_cpu.c core/mmu.c -o $@
 
-test-ipad: $(B)/test_windows_cpu $(B)/test_windows_gpu $(B)/test_windows_ram_mapping $(B)/test_windows_nvme
+ifeq ($(shell uname -s),Darwin)
+SHARE_TEST = $(B)/test_windows_share
+$(B)/test_windows_share: tests/test_windows_share.c host/share.c host/share.h host/net_slirp.h | $(B)
+	$(CC) $(CFLAGS) -std=gnu11 -pthread tests/test_windows_share.c -o $@
+endif
+
+test-ipad: $(B)/test_windows_cpu $(B)/test_windows_gpu $(B)/test_windows_ram_mapping $(B)/test_windows_nvme $(SHARE_TEST)
 	$(B)/test_windows_cpu
 	$(B)/test_windows_gpu
 	$(B)/test_windows_ram_mapping
 	$(B)/test_windows_nvme
+ifneq ($(SHARE_TEST),)
+	$(SHARE_TEST)
+endif
 
 $(B):
 	mkdir -p $(B)

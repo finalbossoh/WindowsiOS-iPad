@@ -32,6 +32,8 @@ static HvWinVirt board;
 static HvDisk disk0 = {.fd = -1};
 static HvDisk disk1 = {.fd = -1};
 static HvDisk tools_disk = {.fd = -1};
+static HvDisk external_disk = {.fd = -1};
+static _Atomic int external_disk_status;
 static int net_on;
 static int share_on;
 static _Atomic int stop_requested;
@@ -189,6 +191,11 @@ int hv_winvm_save_png(const char *path) {
 int hv_winvm_uses_storage_ram(void) { return atomic_load(&storage_ram_active); }
 uint64_t hv_winvm_physical_ram_bytes(void) { return atomic_load(&physical_ram_bytes); }
 int hv_winvm_metal_gpu_ready(void) { return atomic_load(&metal_gpu_ready); }
+int hv_winvm_external_disk_status(void) {
+    int status = atomic_load(&external_disk_status);
+    if (status > 0 && __atomic_load_n(&external_disk.failed, __ATOMIC_RELAXED)) return -1;
+    return status;
+}
 void hv_winvm_memory_pressure(void) { atomic_store(&ram_pressure, 1); }
 
 int hv_winvm_gpu_stats(HvVirtioGpuStats *stats) {
@@ -225,6 +232,9 @@ static void attach_metal_gpu(const char *frameworks) {
 }
 
 static void close_boot_files(void) {
+    hv_nvme_destroy(board.nvme_external);
+    board.nvme_external = NULL;
+    atomic_store(&external_disk_status, 0);
     hv_nvme_destroy(board.nvme_tools);
     hv_nvme_destroy(board.nvme1);
     hv_nvme_destroy(board.nvme0);
@@ -238,6 +248,7 @@ static void close_boot_files(void) {
     hv_disk_close(&disk0);
     hv_disk_close(&disk1);
     hv_disk_close(&tools_disk);
+    hv_disk_close(&external_disk);
     os_unfair_lock_unlock(&disk_lock);
 }
 
@@ -263,6 +274,7 @@ int hv_winvm_create(const HvWinVmConfig *c, char *err, size_t errlen) {
     const char *error = NULL;
     int machine_started = 0;
     memset(&board, 0, sizeof board);
+    atomic_store(&external_disk_status, 0);
 
     HvDisk *d0_ptr = NULL, *d1_ptr = NULL;
     if (c->disk0 && *c->disk0) {
@@ -314,6 +326,15 @@ int hv_winvm_create(const HvWinVmConfig *c, char *err, size_t errlen) {
             if (!board.nvme_tools) hv_disk_close(&tools_disk);
         }
         if (!board.nvme_tools) fprintf(stderr, "winvm: recovery disk unavailable\n");
+    }
+    /* Preserve the existing system, games, GPU and recovery PCI addresses. */
+    if (c->external_disk && *c->external_disk) {
+        if (hv_disk_open_external(&external_disk, c->external_disk) == 0) {
+            board.nvme_external = hv_nvme_create(&m, board.pcie, &external_disk, "WINIOSEXT");
+            if (!board.nvme_external) hv_disk_close(&external_disk);
+        }
+        atomic_store(&external_disk_status, board.nvme_external ? 1 : -1);
+        if (!board.nvme_external) fprintf(stderr, "winvm: external disk unavailable\n");
     }
     hv_winvirt_reset_cpu(&board);
 
@@ -445,6 +466,7 @@ void hv_winvm_flush_disks(void) {
     os_unfair_lock_lock(&disk_lock);
     if (disk0.fd >= 0) hv_disk_sync(&disk0);
     if (disk1.fd >= 0 && !disk1.readonly) hv_disk_sync(&disk1);
+    if (external_disk.fd >= 0) hv_disk_sync(&external_disk);
     os_unfair_lock_unlock(&disk_lock);
 }
 
@@ -463,6 +485,7 @@ int hv_winvm_run_cpu0(void) {
         if (cpus[0].halted == 2 && !atomic_load(&stop_requested)) {
             fprintf(stderr, "winvm: guest requested PSCI SYSTEM_RESET — rebooting...\n");
             join_secondaries();
+            hv_dev_lock(&m);
             /* Reset GIC, ITS, PCIe, and pflash state for warm reboot */
             if (board.gic) {
                 pthread_mutex_lock(&board.gic->mu);
@@ -492,11 +515,10 @@ int hv_winvm_run_cpu0(void) {
                 pthread_mutex_lock(&board.fb->mu);
                 board.fb->active = 0;
                 pthread_mutex_unlock(&board.fb->mu);
-                hv_dev_lock(&m);
                 hv_virtio_gpu_reset(board.fb->gpu);
-                hv_dev_unlock(&m);
             }
             hv_winvirt_reset_cpu(&board);
+            hv_dev_unlock(&m);
             m.flush_pending = 1;
             continue;
         }
@@ -525,7 +547,12 @@ static void finish_cpu0(int reason) {
     atomic_store_explicit(&display_fb, NULL, memory_order_release);
     if (board.fb) {
         hv_fb_metal_stop(board.fb);
-        hv_virtio_gpu_destroy_metal(board.fb->gpu);
+        if (board.gpu_worker) {
+            hv_virtio_gpu_stop_worker(board.gpu_worker);
+            board.gpu_worker = NULL;
+        } else {
+            hv_virtio_gpu_destroy_metal(board.fb->gpu);
+        }
         pthread_mutex_destroy(&board.fb->mu);
         free(board.fb);
         board.fb = NULL;
@@ -555,6 +582,10 @@ static void *cpu0_thread(void *unused) {
 
 void hv_winvm_start(int spawn_cpu0, void (*on_exit)(int reason)) {
     exit_cb = on_exit;
+#if TARGET_OS_IPHONE
+    if (board.fb && board.fb->gpu)
+        board.gpu_worker = hv_virtio_gpu_start_worker(&m, board.fb->gpu);
+#endif
     if (pthread_create(&kicker, NULL, kicker_thread, NULL) != 0) kicker = 0;
     if (managed_ram.file_backed && pthread_create(&ram_writer, NULL, ram_writer_thread, NULL) != 0) {
         ram_writer = 0;

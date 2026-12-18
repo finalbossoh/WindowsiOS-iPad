@@ -499,6 +499,8 @@ static void process_io_cmd(HvNvme *nv, HvNvmeSq *sq, uint16_t sqid, const NvmeCm
                 off += chunk;
                 bytes -= chunk;
             }
+            if (!status && nv->disk->external && (cmd->cdw12 & (1u << 30)) &&
+                hv_disk_flush(nv->disk) != 0) status = 0x0004;
             break;
         }
 
@@ -510,6 +512,8 @@ static void process_io_cmd(HvNvme *nv, HvNvmeSq *sq, uint16_t sqid, const NvmeCm
 
         if (write_from_guest(nv, cmd, off, bytes) != 0) status = 0x0004;
         else nv->wr_bytes += bytes;
+        if (!status && nv->disk->external && (cmd->cdw12 & (1u << 30)) &&
+            hv_disk_flush(nv->disk) != 0) status = 0x0004;
         break;
     }
     case 0x09: /* Dataset Management (TRIM / Deallocate) */

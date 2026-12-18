@@ -21,6 +21,7 @@ typedef struct WinIosDualMapping {
 } WinIosDualMapping;
 
 #define WINIOS_JIT_DEFAULT_BYTES ((size_t)384u << 20) /* 384 MiB */
+#define WINIOS_JIT_LARGE_BYTES ((size_t)512u << 20) /* High-headroom iPads */
 
 void winios_jit_install_trap_handler(void);
 bool winios_jit_is_debugger_attached(void);

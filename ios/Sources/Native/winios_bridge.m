@@ -42,6 +42,10 @@ static BOOL regularFileAtPath(NSString *path, unsigned long long minBytes) {
     dispatch_queue_t _checkpointQueue;
     atomic_bool _checkpointPending;
     atomic_bool _guestGPUDriverReady;
+    _Atomic uint64_t _guestGPUSubmissions;
+    WinIOSExternalStorage *_externalStorage;
+    dispatch_semaphore_t _externalDiskCompletion;
+    atomic_bool _externalDiskRequestedAtBoot;
     dispatch_source_t _diagTimer;
     CFAbsoluteTime _bootStartTime;
     uint64_t _configuredRamMB;
@@ -128,6 +132,10 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
         _diagQueue = dispatch_queue_create("me.ammaar.windowsios.diag", attr);
         _checkpointQueue = dispatch_queue_create("me.ammaar.windowsios.checkpoint", attr);
+        _externalStorage = [[WinIOSExternalStorage alloc] initWithDocumentsPath:[self documentsPath]];
+        __weak typeof(self) weakSelf = self;
+        _externalStorage.onChange = ^{ [weakSelf notifyChanged]; };
+        [_externalStorage reconnect];
         NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
         [nc addObserver:self selector:@selector(onAppBackgroundOrTerminate:) name:UIApplicationDidEnterBackgroundNotification object:nil];
         [nc addObserver:self selector:@selector(onAppBackgroundOrTerminate:) name:UIApplicationWillTerminateNotification object:nil];
@@ -216,7 +224,12 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
 
 - (BOOL)tryAcquireJIT:(BOOL)detachAfter {
     BOOL isPad = UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad;
-    BOOL ok = winios_jit_acquire(WINIOS_JIT_DEFAULT_BYTES, detachAfter, !isPad);
+    size_t bytes = WINIOS_JIT_DEFAULT_BYTES;
+    if (isPad && winios_available_memory_bytes() >= (4ull << 30))
+        bytes = WINIOS_JIT_LARGE_BYTES;
+    BOOL ok = winios_jit_acquire(bytes, detachAfter, !isPad);
+    if (!ok && bytes != WINIOS_JIT_DEFAULT_BYTES && winios_jit_is_debugger_attached())
+        ok = winios_jit_acquire(WINIOS_JIT_DEFAULT_BYTES, detachAfter, NO);
     dispatch_async(_diagQueue, ^{
         [self writeDiagnosticsSnapshot];
     });
@@ -450,9 +463,20 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     return _vmRunning && atomic_load(&_guestGPUDriverReady);
 }
 
+- (uint64_t)guestGPUSubmissions {
+    return _vmRunning ? atomic_load(&_guestGPUSubmissions) : 0;
+}
+
+- (WinIOSExternalStorage *)externalStorage { return _externalStorage; }
+
+- (NSInteger)externalDiskStatus {
+    int status = hv_winvm_external_disk_status();
+    return _vmRunning && atomic_load(&_externalDiskRequestedAtBoot) && !status ? -1 : status;
+}
+
 - (void)prepareAndStartWithLayer:(nullable CAMetalLayer *)layer {
     if (layer) _pendingLayer = layer;
-    if (_vmRunning || _starting || _unpacking) return;
+    if (_vmRunning || _starting || _unpacking || _externalStorage.busy || _externalStorage.diskInUse) return;
 
     NSString *dir = [self machineDirectory];
     if (![self checkBootFilesInDirectory:dir]) return;
@@ -509,7 +533,7 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
 }
 
 - (void)startConfiguredVMInDirectory:(NSString *)dir {
-    if (_vmRunning || _starting) return;
+    if (_vmRunning || _starting || _externalStorage.busy || _externalStorage.diskInUse) return;
     [self configureAudioSessionAndMicPermission];
 
     WinIosDualMapping jit = winios_jit_mapping();
@@ -567,38 +591,70 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     CAMetalLayer *initialLayer = _pendingLayer;
     hv_winvm_set_display_layer((__bridge void *)initialLayer);
     _starting = YES;
+    atomic_store(&_externalDiskRequestedAtBoot, _externalStorage.diskEnabled);
+    NSURL *externalURL = [_externalStorage reserveDiskForBoot];
+    dispatch_semaphore_t diskCompletion = externalURL ? dispatch_semaphore_create(0) : nil;
+    _externalDiskCompletion = diskCompletion;
     [self reportBootStatus:@"Starting Windows 11… Preparing guest memory and devices."];
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        HvWinVmConfig cfg = {
-            .code_fd = codePath.fileSystemRepresentation,
-            .vars_fd = varsPath.fileSystemRepresentation,
-            .disk0 = diskPath.fileSystemRepresentation,
-            .disk1 = gameDiskPath.fileSystemRepresentation,
-            .share_dir = sharedDir.fileSystemRepresentation,
-            .share_sock = shareSock.fileSystemRepresentation,
-            .ncpus = cpuCount,
-            .ram_mb = ramMB,
-            .jit_bytes = jit.size,
-            .jit_rx = jit.rx_addr,
-            .jit_rw = jit.rw_addr,
-            .prealloc_ram = preallocRam,
-            .enable_sound = 1,
-            .ram_directory = ramDirectory.fileSystemRepresentation,
-            .available_mem_bytes = available,
-            .ram_mode = ramMode,
-            .gpu_frameworks = frameworks.fileSystemRepresentation,
-            .disk1_writable = 1,
-            .tools_disk = toolsPath.fileSystemRepresentation,
+        BOOL (^createVM)(NSURL *) = ^BOOL(NSURL *diskURL) {
+            HvWinVmConfig cfg = {
+                .code_fd = codePath.fileSystemRepresentation,
+                .vars_fd = varsPath.fileSystemRepresentation,
+                .disk0 = diskPath.fileSystemRepresentation,
+                .disk1 = gameDiskPath.fileSystemRepresentation,
+                .share_dir = sharedDir.fileSystemRepresentation,
+                .share_sock = shareSock.fileSystemRepresentation,
+                .ncpus = cpuCount,
+                .ram_mb = ramMB,
+                .jit_bytes = jit.size,
+                .jit_rx = jit.rx_addr,
+                .jit_rw = jit.rw_addr,
+                .prealloc_ram = preallocRam,
+                .enable_sound = 1,
+                .ram_directory = ramDirectory.fileSystemRepresentation,
+                .available_mem_bytes = available,
+                .ram_mode = ramMode,
+                .gpu_frameworks = frameworks.fileSystemRepresentation,
+                .disk1_writable = 1,
+                .tools_disk = toolsPath.fileSystemRepresentation,
+                .external_disk = diskURL.fileSystemRepresentation,
+            };
+            char details[512] = {0};
+            BOOL created = hv_winvm_create(&cfg, details, sizeof details) == 0;
+            BOOL attached = created && diskURL && hv_winvm_external_disk_status() == 1;
+            NSString *error = created ? nil : [NSString stringWithFormat:@"Could not start Windows. %s", details];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self->_starting = NO;
+                if (!attached) {
+                    self->_externalDiskCompletion = nil;
+                    [self->_externalStorage releaseDiskAfterBoot];
+                }
+                if (error) [self reportBootStatus:error];
+                else [self finishStartingVMWithLayer:initialLayer];
+            });
+            return attached;
         };
-        char details[512] = {0};
-        BOOL created = hv_winvm_create(&cfg, details, sizeof details) == 0;
-        NSString *error = created ? nil : [NSString stringWithFormat:@"Could not start Windows. %s", details];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            self->_starting = NO;
-            if (error) [self reportBootStatus:error];
-            else [self finishStartingVMWithLayer:initialLayer];
-        });
+        if (externalURL) {
+            NSFileCoordinator *coordinator = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
+            __block BOOL started = NO;
+            __block BOOL diskAttached = NO;
+            /* Keep the coordinated writer alive for the entire VM session,
+               until all disk I/O has finished and the backing fd is closed. */
+            [coordinator coordinateWritingItemAtURL:externalURL options:0 error:nil
+                                         byAccessor:^(NSURL *url) {
+                started = YES;
+                diskAttached = createVM(url);
+                if (diskAttached) dispatch_semaphore_wait(diskCompletion, DISPATCH_TIME_FOREVER);
+            }];
+            if (!started) createVM(nil);
+            if (diskAttached) dispatch_async(dispatch_get_main_queue(), ^{
+                [self->_externalStorage releaseDiskAfterBoot];
+            });
+        } else {
+            createVM(nil);
+        }
     });
 }
 
@@ -610,6 +666,7 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
 
     _vmRunning = YES;
     atomic_store(&_guestGPUDriverReady, false);
+    atomic_store(&_guestGPUSubmissions, 0);
     _bootStartTime = CFAbsoluteTimeGetCurrent();
     _diagTickCount = 0;
     _lastScreenshotFrames = 0;
@@ -705,21 +762,28 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         HvVirtioGpuStats gpu;
         int sampled = hv_winvm_gpu_stats(&gpu);
         if (sampled > 0) {
-            atomic_store(&_guestGPUDriverReady, (gpu.device_status & 4) != 0);
+            BOOL driverReady = (gpu.device_status & 4) && !(gpu.device_status & 0x80);
+            atomic_store(&_guestGPUDriverReady, driverReady);
+            atomic_store(&_guestGPUSubmissions, gpu.submissions);
             gpuSnapshot = [NSString stringWithFormat:
                 @"gpu_device_status: 0x%02x\ngpu_control_requests: %llu\n"
                 @"gpu_last_command: 0x%04x\ngpu_pending_fences: %u\n"
+                @"gpu_3d_submissions: %llu\ngpu_3d_submitted_bytes: %llu\ngpu_active_contexts: %u\n"
+                @"gpu_readback_frames: %llu\ngpu_native_texture: %d\ngpu_renderer_worker: %d\n"
                 @"gpu_control_errors: %llu\ngpu_last_failed_command: 0x%04x\ngpu_last_error: 0x%04x\n"
                 @"gpu_scanout: %u\ngpu_scanout_ready: %d\ngpu_scanout_revision: %llu\n"
                 @"gpu_guest_driver_ready: %@\n",
                 gpu.device_status, (unsigned long long)gpu.control_requests, gpu.last_command, gpu.pending_fences,
+                (unsigned long long)gpu.submissions, (unsigned long long)gpu.submitted_bytes, gpu.active_contexts,
+                (unsigned long long)gpu.readbacks, gpu.native_texture, gpu.dedicated_worker,
                 (unsigned long long)gpu.control_errors, gpu.last_failed_command, gpu.last_error,
                 gpu.scanout, gpu.scanout_ready, (unsigned long long)gpu.scanout_revision,
-                (gpu.device_status & 4) ? @"true" : @"false"];
+                driverReady ? @"true" : @"false"];
         } else if (sampled < 0) {
             gpuSnapshot = @"gpu_stats: device busy\n";
         } else {
             atomic_store(&_guestGPUDriverReady, false);
+            atomic_store(&_guestGPUSubmissions, 0);
         }
         hv_winvm_usb_stats(&kbdReady, &tabReady, &usbDelivered);
         hv_winvm_engine_stats(&jitUsedBytes, &jitCapBytes, &jitFullFlushes, &wfiTicks,
@@ -764,6 +828,8 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         @"frames_presented: %llu\n"
         @"display_present_rate_hz: %.1f\n"
         @"game_disk_bytes: %llu\n"
+        @"external_disk_status: %ld\n"
+        @"external_folder_available: %d\n"
         @"%@"
         @"usb_kbd_ready: %d\n"
         @"usb_tab_ready: %d\n"
@@ -792,6 +858,8 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         frames,
         presentRate,
         _gameDiskBytes,
+        (long)self.externalDiskStatus,
+        hv_share_external_available(),
         gpuSnapshot,
         kbdReady,
         tabReady,
@@ -806,6 +874,12 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
 
 - (void)handleVMExitWithReason:(NSString *)reason {
     _vmRunning = NO;
+    if (_externalDiskCompletion) {
+        dispatch_semaphore_signal(_externalDiskCompletion);
+        _externalDiskCompletion = nil;
+    } else {
+        [_externalStorage releaseDiskAfterBoot];
+    }
     [self stopDiagTimer];
     [[UIApplication sharedApplication] setIdleTimerDisabled:NO];
     [self reportBootStatus:[NSString stringWithFormat:@"Stopped (%@)", reason]];

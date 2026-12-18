@@ -6,21 +6,28 @@
 #include "virtio.h"
 #define HV_GPU_HOSTMEM_SIZE (UINT64_C(4) << 30)
 typedef struct HvVirtioGpu HvVirtioGpu;
+typedef struct HvGpuWorker HvGpuWorker;
 typedef struct HvVirtioGpuStats {
     uint64_t control_requests, control_errors, scanout_revision;
+    uint64_t submissions, submitted_bytes, readbacks;
     uint32_t device_status, last_command, last_failed_command, last_error, scanout;
-    unsigned pending_fences;
-    int scanout_ready;
+    unsigned pending_fences, active_contexts;
+    int scanout_ready, native_texture, dedicated_worker;
 } HvVirtioGpuStats;
 /* Takes ownership of backend on success. Call/poll/capture under dev_mu. */
 HvVirtioGpu *hv_virtio_gpu_create(HvMachine *, HvPcie *, WinGpuBackend *);
-/* Check and drain device work on CPU 0 with the device lock held. */
+/* Check and drain device work on the renderer's owner thread with dev_mu held. */
 int hv_virtio_gpu_has_work(HvVirtioGpu *);
 void hv_virtio_gpu_poll(HvVirtioGpu *);
+/* Installed before guest CPUs start; the callback remains valid until destroy. */
+void hv_virtio_gpu_set_wakeup(HvVirtioGpu *, void (*wake)(void *), void *opaque);
 void hv_virtio_gpu_reset(HvVirtioGpu *);
 void hv_virtio_gpu_destroy(HvVirtioGpu *);
 void hv_virtio_gpu_poll_metal(HvVirtioGpu *);
 void hv_virtio_gpu_destroy_metal(HvVirtioGpu *);
+HvGpuWorker *hv_virtio_gpu_start_worker(HvMachine *, HvVirtioGpu *);
+/* Joins the renderer thread, which destroys the GPU on its own context. */
+void hv_virtio_gpu_stop_worker(HvGpuWorker *);
 int hv_virtio_gpu_frame_info(HvVirtioGpu *, WinRamfb *);
 /* Read under the device lock. Pending fences do not advance the scanout revision. */
 void hv_virtio_gpu_revisions(const HvVirtioGpu *, uint64_t *scanout, uint64_t *cursor);

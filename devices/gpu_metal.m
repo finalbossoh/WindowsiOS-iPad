@@ -4,7 +4,10 @@
 
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <stdlib.h>
+#include <time.h>
 #include <unistd.h>
+#include <pthread/qos.h>
 
 #include "virtio_gpu.h"
 
@@ -19,6 +22,89 @@ void hv_virtio_gpu_destroy_metal(HvVirtioGpu *gpu) {
     @autoreleasepool {
         hv_virtio_gpu_destroy(gpu);
     }
+}
+
+struct HvGpuWorker {
+    HvMachine *machine;
+    HvVirtioGpu *gpu;
+    pthread_t thread;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int notified, stopping;
+};
+
+static void wake_renderer(void *opaque) {
+    HvGpuWorker *worker = opaque;
+    pthread_mutex_lock(&worker->mu);
+    worker->notified = 1;
+    pthread_cond_signal(&worker->cv);
+    pthread_mutex_unlock(&worker->mu);
+}
+
+static void *renderer_thread(void *opaque) {
+    HvGpuWorker *worker = opaque;
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+    int pending = 0;
+    for (;;) {
+        pthread_mutex_lock(&worker->mu);
+        if (!worker->notified && !worker->stopping) {
+            /* Some fences complete without a callback until the next poll.
+               Idle polling also catches entries published without a doorbell. */
+            const struct timespec interval = {0, pending ? 500000 : 5000000};
+            pthread_cond_timedwait_relative_np(&worker->cv, &worker->mu, &interval);
+        }
+        int stop = worker->stopping;
+        worker->notified = 0;
+        pthread_mutex_unlock(&worker->mu);
+        if (stop) break;
+
+        hv_dev_lock(worker->machine);
+        hv_virtio_gpu_poll_metal(worker->gpu);
+        pending = hv_virtio_gpu_has_work(worker->gpu);
+        hv_dev_unlock(worker->machine);
+    }
+    hv_dev_lock(worker->machine);
+    hv_virtio_gpu_destroy_metal(worker->gpu);
+    hv_dev_unlock(worker->machine);
+    return NULL;
+}
+
+HvGpuWorker *hv_virtio_gpu_start_worker(HvMachine *machine, HvVirtioGpu *gpu) {
+    if (!gpu) return NULL;
+    HvGpuWorker *worker = calloc(1, sizeof *worker);
+    if (!worker) return NULL;
+    worker->machine = machine;
+    worker->gpu = gpu;
+    if (pthread_mutex_init(&worker->mu, NULL) != 0) {
+        free(worker);
+        return NULL;
+    }
+    if (pthread_cond_init(&worker->cv, NULL) != 0) {
+        pthread_mutex_destroy(&worker->mu);
+        free(worker);
+        return NULL;
+    }
+    hv_virtio_gpu_set_wakeup(gpu, wake_renderer, worker);
+    if (pthread_create(&worker->thread, NULL, renderer_thread, worker) != 0) {
+        hv_virtio_gpu_set_wakeup(gpu, NULL, NULL);
+        pthread_cond_destroy(&worker->cv);
+        pthread_mutex_destroy(&worker->mu);
+        free(worker);
+        return NULL;
+    }
+    return worker;
+}
+
+void hv_virtio_gpu_stop_worker(HvGpuWorker *worker) {
+    if (!worker) return;
+    pthread_mutex_lock(&worker->mu);
+    worker->stopping = 1;
+    pthread_cond_signal(&worker->cv);
+    pthread_mutex_unlock(&worker->mu);
+    pthread_join(worker->thread, NULL);
+    pthread_cond_destroy(&worker->cv);
+    pthread_mutex_destroy(&worker->mu);
+    free(worker);
 }
 
 /* Import the renderer's exported scanout into a shared Metal buffer. The

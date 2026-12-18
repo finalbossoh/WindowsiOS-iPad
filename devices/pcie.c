@@ -203,6 +203,7 @@ static void ecam_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     uint32_t bus = (uint32_t)(off >> 20), slot = (off >> 15) & 31, fn = (off >> 12) & 7, reg = off & 0xfff;
     HvPciDev *d = bus == 0 && fn == 0 ? p->dev[slot] : NULL;
     if (!d) return;
+    memset(p->bar_cache, 0, sizeof p->bar_cache);
     if (getenv("HV_PCI_LOG") && slot == (uint32_t)atoi(getenv("HV_PCI_LOG")))
         fprintf(stderr, "pci %u: write %03x (%u) = %llx\n", slot, reg, size, (unsigned long long)v);
     uint16_t old_cmd = get16(d->config + PCI_COMMAND);
@@ -221,15 +222,35 @@ static void ecam_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
 }
 
 static HvPciDev *bar_lookup(HvPcie *p, uint64_t pa, int *bar, uint64_t *off) {
+    uint64_t page = pa >> HV_TLB_PAGE_BITS;
+    unsigned index = (unsigned)page & (HV_PCI_BAR_CACHE_SIZE - 1);
+    __typeof__(p->bar_cache[0]) *cached = &p->bar_cache[index];
+    if (cached->device && cached->page == page && p->dev[cached->slot] == cached->device) {
+        *bar = cached->bar;
+        *off = pa - cached->base;
+        return cached->device;
+    }
+    /* Page-aligned BARs allow caching the winning decoder for the entire
+       page, even if an earlier device's BAR overlaps it. */
+    int cacheable = 1;
     for (int s = 0; s < HV_PCI_SLOTS; s++) {
         HvPciDev *d = p->dev[s];
         if (!d || !(get16(d->config + PCI_COMMAND) & CMD_MEMORY)) continue;
         for (int b = 0; b < 6; b++) {
             if (!d->bar_size[b]) continue;
             uint64_t base = hv_pci_bar_addr(d, b);
+            if (base && ((base | d->bar_size[b]) & ((1u << HV_TLB_PAGE_BITS) - 1)))
+                cacheable = 0;
             if (base && pa - base < d->bar_size[b]) {
                 *bar = b;
                 *off = pa - base;
+                if (cacheable) {
+                    cached->device = d;
+                    cached->page = page;
+                    cached->base = base;
+                    cached->slot = (uint8_t)s;
+                    cached->bar = (uint8_t)b;
+                }
                 return d;
             }
         }
@@ -314,6 +335,7 @@ int hv_pcie_attach(HvPcie *p, HvPciDev *d) {
     for (int s = 0; s < HV_PCI_SLOTS; s++) {
         if (p->dev[s]) continue;
         p->dev[s] = d;
+        memset(p->bar_cache, 0, sizeof p->bar_cache);
         d->bus = p;
         d->slot = s;
         return s;
@@ -346,6 +368,7 @@ void hv_pcie_set_its(HvPcie *p, HvGicIts *its, uint64_t translater_pa) {
 
 void hv_pcie_reset(HvPcie *p) {
     if (!p) return;
+    memset(p->bar_cache, 0, sizeof p->bar_cache);
     memset(p->line_count, 0, sizeof p->line_count);
     for (int s = 0; s < HV_PCI_SLOTS; s++) {
         HvPciDev *d = p->dev[s];

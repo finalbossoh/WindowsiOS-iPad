@@ -256,6 +256,38 @@ echo Usage: Install-GPU-Offline.cmd D:
 echo Replace D: with the drive containing your offline Windows installation.
 exit /b 1
 ''')
+    contents[PurePosixPath('/Prepare-External-Disk.cmd')] = batch_file(r'''@echo off
+setlocal
+"%SystemRoot%\System32\fltmc.exe" >nul 2>&1
+if errorlevel 1 (
+    echo Run as Administrator.
+    pause
+    exit /b 1
+)
+echo This initializes the new, empty WindowsiOS external virtual disk only.
+choice /C YN /N /M "Create an NTFS volume on the empty WINIOSEXT disk? [Y/N] "
+if not "%errorlevel%"=="1" exit /b 1
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "$ErrorActionPreference='Stop'; try { $d=@(Get-Disk | Where-Object {$_.SerialNumber -and $_.SerialNumber.Trim() -eq 'WINIOSEXT'}); if($d.Count -ne 1 -or $d[0].IsBoot -or $d[0].IsSystem){throw 'The dedicated external disk is not attached.'}; if($d[0].PartitionStyle -ne 'RAW'){throw 'The external disk already contains a partition table. Open Disk Management to manage it.'}; if($d[0].IsOffline){Set-Disk -Number $d[0].Number -IsOffline $false}; Initialize-Disk -Number $d[0].Number -PartitionStyle GPT; $p=New-Partition -DiskNumber $d[0].Number -UseMaximumSize -AssignDriveLetter; $p | Format-Volume -FileSystem NTFS -NewFileSystemLabel 'External' -Confirm:$false; Write-Host 'The external drive is ready.' } catch { Write-Host $_.Exception.Message; exit 1 }"
+set "result=%errorlevel%"
+pause
+exit /b %result%
+''')
+    contents[PurePosixPath('/Extend-System-Disk.cmd')] = batch_file(r'''@echo off
+setlocal
+"%SystemRoot%\System32\fltmc.exe" >nul 2>&1
+if errorlevel 1 (
+    echo Run as Administrator.
+    pause
+    exit /b 1
+)
+echo Extend the current Windows system partition into adjacent unallocated space.
+choice /C YN /N /M "Extend the WindowsiOS system volume? [Y/N] "
+if not "%errorlevel%"=="1" exit /b 1
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "$ErrorActionPreference='Stop'; try { $letter=$env:SystemDrive[0]; $p=Get-Partition -DriveLetter $letter; $d=Get-Disk -Number $p.DiskNumber; if(!$d.SerialNumber -or $d.SerialNumber.Trim() -ne 'WIN11IOS01' -or !$d.IsBoot){throw 'Cannot identify the WindowsiOS boot disk.'}; $size=Get-PartitionSupportedSize -DriveLetter $letter; if($size.SizeMax -gt $p.Size){Resize-Partition -DriveLetter $letter -Size $size.SizeMax -Confirm:$false}; $volume=Get-Volume -DriveLetter $letter; Write-Host ('System volume: {0:N2} GiB' -f ($volume.Size/1GB)); } catch { Write-Host $_.Exception.Message; exit 1 }"
+set "result=%errorlevel%"
+pause
+exit /b %result%
+''')
     contents[PurePosixPath('/Verify-DirectX.c')] = (ROOT / 'tools/windows_directx_smoke.c').read_bytes()
     contents[PurePosixPath('/LICENSE-WindowsiOS.txt')] = (ROOT / 'LICENSE').read_bytes()
     if probe.exists():
@@ -273,6 +305,8 @@ exit /b 1
         'If Windows cannot sign in, start the Windows Recovery Environment Command Prompt.\r\n'
         'Use diskpart, list volume, exit to locate WINIOSHELP and the Windows installation.\r\n'
         'From WINIOSHELP run Install-GPU-Offline.cmd with the Windows drive letter as its argument.\r\n'
+        'Run Prepare-External-Disk.cmd as Administrator to initialize a newly attached empty external NVMe disk.\r\n'
+        'Run Extend-System-Disk.cmd as Administrator after enlarging the WindowsiOS primary image.\r\n'
         'If the older display-only VirtIO driver is installed, uninstall it first.\r\n'
         'The ARM64X package supports native ARM64 and emulated x64 applications.\r\n'
         'This installer does not change Secure Boot or test-signing settings.\r\n'

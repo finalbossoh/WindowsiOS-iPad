@@ -126,6 +126,7 @@ typedef struct HvCpu {
     uint64_t asid0_ttbr0;    /* TTBR0 BADDR last bound to ASID 0 (guards ASID-less guests) */
     int asid0_used;          /* whether any user IJC entry filled under ASID 0 */
     uint64_t timer_due;      /* host time this CPU's timer next fires (the dispatcher's last tick said), 0: none */
+    unsigned tlb_layout;    /* zero until the complete TLB has been initialized */
     /* Distinct TLB slots filled since the last flush of the matching address
        half. A context switch can clear the list instead of scanning all three
        tables, even when the same slots were refilled many times. */

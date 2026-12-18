@@ -38,11 +38,19 @@ Windows 첫 부팅의 **Getting devices ready**에서 멈추면 다음 부팅 �
 
 Direct3D 11은 실험적입니다. VirtIO 큐, 펜스, 스캔아웃 전환에는 호스트 테스트가 있습니다. 실제 iPad에서 드라이버 초기화와 GPU 셰이더 결과를 확인하는 단계가 남아 있습니다.
 
-`boot_status.txt`에서 `gpu_guest_driver_ready: true`와 증가하는 `gpu_control_requests`를 확인합니다. 앱에 VirtIO GPU가 준비됐다는 상태만 표시되면 Windows가 드라이버를 로드했는지는 알 수 없습니다. `display_present_rate_hz`는 iPad에서 표시를 완료한 프레임의 빈도입니다. 게임 자체의 FPS와는 별도로 봅니다.
+VirtIO GPU가 PCI 구성 및 큐별 MSI-X 벡터 설정을 지원합니다. WDDM v0.6이 기존 드라이버 설치 후 벡터를 설정하다 실패하는 문제를 수정했습니다. `boot_status.txt`에서 `gpu_guest_driver_ready: true`, `gpu_control_requests`, `gpu_3d_submissions`를 확인하면 드라이버 초기화와 실제 3D 명령 전송을 구분할 수 있습니다. `display_present_rate_hz`는 iPad에서 표시를 완료한 프레임의 빈도입니다.
 
 `WindowsiOS-DisplaySetup.zip`이 Shared 폴더에 있으면 게스트 브라우저에서 `http://10.0.2.4/WindowsiOS-DisplaySetup.zip`으로 받아 압축을 풉니다. 관리자로 `Install-Display-Driver.cmd`를 실행하고 Windows를 재시작한 뒤 `Check-Display.cmd`를 실행합니다. 이 도구는 VirtIO 어댑터에서 셰이더 실행과 픽셀 읽기를 검사합니다. 오버워치 설치 전 하드웨어 기능 수준 11_0 이상을 확인합니다. [오버워치 시스템 요구 사항](https://store.steampowered.com/app/2357570/Overwatch/)
 
 Windows 시스템 드라이브와 별도로 게임을 저장하려면 `windows-games.hvsparse` 또는 `windows-games.img`를 `Machines/Win11`에 둡니다. 앱은 다음 부팅에 아카이브를 가상 디스크로 풀어 쓰기 가능한 보조 NVMe로 연결합니다. 게임 설치 중 늘어나는 데이터만큼 iPad의 물리 저장 공간도 필요합니다. 초기화된 Games 이미지에 도구가 포함되어 있으면 Games 드라이브의 **DisplaySetup**에서도 실행할 수 있습니다.
+
+## 외장 저장 장치 연결
+
+1. iPad에 USB SSD 또는 외장 디스크를 연결하고 앱의 **External Storage → Choose folder**에서 사용할 폴더를 선택합니다. Windows 브라우저의 `http://10.0.2.4/.henge/external/` 또는 **Open files in Windows**에서 기존 파일을 열거나 다운로드하고 파일을 업로드할 수 있습니다.
+2. Windows에서 외장 장치에 프로그램과 게임을 설치하려면 앱의 **Create virtual disk**에서 8~256GiB의 용량을 선택합니다. 앱은 선택한 외장 폴더에 `WindowsiOS-ExternalDisk.img`를 생성하고 다음 부팅에 쓰기 가능한 NVMe 장치로 연결합니다.
+3. 새 가상 디스크에만 WINIOSHELP의 `Prepare-External-Disk.cmd`를 관리자 권한으로 실행합니다. 초기화가 완료되면 Windows의 파일 탐색기에 새 드라이브가 표시됩니다. Windows를 종료하고 가상 디스크 연결이 해제된 뒤 외장 장치를 분리합니다.
+
+시스템 이미지의 용량을 늘린 경우 WINIOSHELP의 `Extend-System-Disk.cmd`를 관리자 권한으로 실행하면 Windows의 시스템 파티션을 인접한 미할당 공간까지 확장합니다.
 
 ## 블루투스 입력과 전체화면
 
@@ -52,7 +60,7 @@ Windows 시스템 드라이브와 별도로 게임을 저장하려면 `windows-g
 
 Metal은 VirtIO 화면 또는 커서의 상태가 바뀌거나 표시 영역이 달라졌을 때 프레임을 다시 제출합니다. 커서만 움직일 때는 이미 복사한 게스트 화면 텍스처를 재사용합니다. 진단 PNG는 새 프레임의 픽셀을 CPU에서 바로 읽을 수 있을 때 저장합니다. GPU 텍스처만 있는 프레임은 표시하고 다음 캡처 기회를 기다립니다.
 
-VirtIO GPU에 처리할 명령, 펜스 또는 리셋이 없으면 Metal 렌더러 폴링을 건너뜁니다. 다른 vCPU의 그래픽 명령이나 비동기 펜스 완료는 렌더러를 담당하는 vCPU를 깨웁니다. CPU에서 복사하는 VirtIO 화면은 지원되는 경우 Metal 텍스처의 공유 버퍼에 직접 써서 중간 복사를 줄입니다.
+VirtIO GPU의 명령, 펜스 및 리셋은 iPad에서 전용 렌더러 스레드가 처리합니다. 큐 알림이나 비동기 펜스 완료 시 스레드를 깨우고, 처리가 끝난 큐의 인터럽트를 묶어 전달합니다. CPU에서 복사하는 VirtIO 화면은 지원되는 경우 Metal 텍스처의 공유 버퍼에 직접 써서 중간 복사를 줄입니다.
 
 iPad용 화면 셰이더는 Xcode 빌드 중에 컴파일합니다. 2D 화면은 변경된 영역만 공유 버퍼로 복사하고, 포인터가 이동하면 커서 텍스처를 재사용합니다. Windows가 부팅 디스크를 읽을 때 NVMe는 검증된 RAM 영역에 데이터를 직접 읽어 들입니다. [Metal 셰이더 라이브러리](https://developer.apple.com/documentation/metal/shader-libraries)
 
@@ -66,6 +74,8 @@ iPad 부팅 화면의 **Guest CPU**에서 가상 CPU 수를 조절합니다. 기
 
 **Fast desktop settings**를 누르면 4 vCPU(기기 상한에 맞춰 조절), 4GiB RAM, Automatic을 선택합니다. 여러 코어가 같은 ARM64 코드 블록을 동시에 요청하는 경우 이미 생성 중인 변환을 재사용합니다. `jit_reused_translations`와 `jit_total_resets`에서 실제 재사용 횟수와 JIT 초기화 횟수를 확인할 수 있습니다.
 
+전체 TLB 초기화는 실제 캐시된 슬롯을 중심으로 처리하며, 코드 페이지가 바뀔 때 해당 페이지에 연결된 JIT 분기를 찾아 무효화합니다. PCIe BAR 주소 변환에도 페이지 기반 캐시를 적용합니다. 앱 가용 메모리가 4GiB 이상인 iPad에서는 512MiB JIT 캐시를 시도하고 필요하면 기존 384MiB 크기로 실행합니다.
+
 여러 작업을 동시에 실행한다면 4개와 6개로 같은 작업의 완료 시간을 비교해 보세요. 가상 CPU마다 변환 캐시와 스레드가 필요합니다. 화면 반응이 느려지거나 메모리가 부족해지면 Windows를 종료한 뒤 개수를 줄이세요.
 
 ## 게스트 RAM 선택
@@ -74,7 +84,7 @@ iPad 부팅 화면의 **Guest RAM**에서 2~16GiB를 256MiB 단위로 선택할 
 
 | 모드 | 동작 |
 | --- | --- |
-| **Automatic** | 선택한 RAM을 넣고도 앱 여유 768MiB가 있으면 익명 메모리를 사용합니다. 여유가 부족하면 앱 메모리 1.25GiB를 확보한 상태에서 게스트 RAM의 앞부분 최대 2GiB를 익명 메모리로, 나머지를 파일로 매핑합니다. `ram_physical_mb`에 익명 매핑 용량이 표시됩니다. |
+| **Automatic** | 선택한 RAM을 넣고도 앱 여유 768MiB가 있으면 익명 메모리를 사용합니다. 여유가 부족하면 앱 메모리 1.25GiB를 확보하고 게스트 RAM의 앞부분 최대 2GiB를 익명 메모리로, 나머지를 파일로 매핑합니다. 앱 가용 메모리가 6GiB 이상인 경우에는 익명 매핑을 최대 4GiB까지 늘립니다. `ram_physical_mb`에 익명 매핑 용량이 표시됩니다. |
 | **RAM** | 물리 메모리 경로를 사용합니다. 앱 메모리가 부족하면 부팅 전에 오류를 표시합니다. |
 | **Storage** | 앱 전용 임시 파일을 사용합니다. 선택한 게스트 RAM보다 1GiB 이상의 여유 공간이 더 필요합니다. |
 
@@ -84,7 +94,7 @@ iPad 부팅 화면의 **Guest RAM**에서 2~16GiB를 256MiB 단위로 선택할 
 
 ## 테스트 및 출처
 
-`make test-ipad`는 가상 CPU 수 제한, 분기 캐시 무효화와 주소 공간 ID 재사용, 코어별 메모리 쓰기 권한 추적, VirtIO GPU 명령, RAM 매핑, NVMe 쓰기를 확인합니다. macOS와 Linux에서 실행할 수 있습니다. `HV_BENCH_CPU=1 build/test_windows_cpu`는 32개 페이지의 분기 대상을 등록하고 사용자 분기 캐시를 초기화하는 작업을 2,000회 반복해 소요 시간을 출력합니다. 이 테스트는 호스트에서 실행하며 Windows 전체 실행 성능은 별도로 측정해야 합니다.
+`make test-ipad`는 가상 CPU 수 제한, 분기 캐시 무효화와 주소 공간 ID 재사용, 코어별 메모리 쓰기 권한 추적, VirtIO GPU 명령, RAM 매핑, NVMe 쓰기를 확인합니다. macOS에서는 외장 폴더 파일 전송과 연결 해제도 검사합니다. `HV_BENCH_CPU=1 build/test_windows_cpu`는 32개 페이지의 분기 대상을 등록하고 사용자 분기 캐시를 초기화하는 작업을 2,000회 반복해 소요 시간을 출력합니다. 이 테스트는 호스트에서 실행하며 Windows 전체 실행 성능은 별도로 측정해야 합니다.
 
 주소 캐시의 짧은 목록이 넘치면 채워진 슬롯의 비트맵을 이용해 사용자·커널 항목을 정리합니다. GPU 펜스 완료는 토큰으로 조회하고 완료된 요청을 한 번에 회수합니다. `HV_BENCH_CPU=1 build/test_windows_cpu`와 `HV_BENCH_GPU=1 build/test_windows_gpu`에서 내부 작업 시간을 출력합니다. 이전 Linux x64 호스트의 3회 비교 중앙값에서 4,096페이지의 사용자 TLB 정리 1,000회는 111.0ms에서 12.4ms로, 펜스 완료 신호 51,200개는 17.35ms에서 0.96ms로 줄었습니다. 새로운 처리 테스트에서는 완료가 지연된 512개의 프레임 갱신을 내부 펜스 2개로 처리하고, 한 시점에 최대 1개의 펜스만 대기하는 것을 확인합니다. iPad에서 부팅 시간, 게임 실행과 FPS를 측정하는 단계가 남아 있습니다.
 

@@ -38,6 +38,38 @@
 
 static char root[PATH_MAX];
 static char agent_path[PATH_MAX];
+static pthread_rwlock_t external_mu = PTHREAD_RWLOCK_INITIALIZER;
+static char external_folder[PATH_MAX];
+static dev_t external_device;
+static ino_t external_inode;
+static HvShareCoordinator external_coordinator;
+
+static int external_available_locked(void) {
+    struct stat st;
+    return external_folder[0] && stat(external_folder, &st) == 0 &&
+           S_ISDIR(st.st_mode) && st.st_dev == external_device && st.st_ino == external_inode;
+}
+
+int hv_share_external_available(void) {
+    if (pthread_rwlock_tryrdlock(&external_mu) != 0) return -1;
+    int available = external_available_locked();
+    pthread_rwlock_unlock(&external_mu);
+    return available;
+}
+
+int hv_share_set_external_folder(const char *folder, HvShareCoordinator coordinator) {
+    char resolved[PATH_MAX] = {0};
+    struct stat st = {0};
+    if (folder && (!realpath(folder, resolved) || stat(resolved, &st) != 0 ||
+                   !S_ISDIR(st.st_mode))) return -1;
+    pthread_rwlock_wrlock(&external_mu);
+    strcpy(external_folder, resolved);
+    external_device = st.st_dev;
+    external_inode = st.st_ino;
+    external_coordinator = coordinator;
+    pthread_rwlock_unlock(&external_mu);
+    return 0;
+}
 
 /* ---- the clipboard ---- */
 
@@ -144,6 +176,7 @@ typedef struct Request {
     long long range_from, range_to; /* -1: none */
     long chunk_left;
     int body_done;
+    const char *external_root; /* borrowed while the external folder read lock is held */
 } Request;
 
 /* A growing string for XML. */
@@ -352,7 +385,60 @@ static int decode_path(const char *in, char *out, size_t cap) {
     return 0;
 }
 
-static int local_path(const char *path, char *out, size_t cap) {
+/* Use the reserved service namespace to avoid a collision with user files
+   in the original Shared folder. */
+static const char *external_relative(const char *path) {
+    size_t length = strlen(HV_SHARE_EXTERNAL_PATH);
+    if (strncmp(path, HV_SHARE_EXTERNAL_PATH, length) != 0 ||
+        (path[length] != '/' && path[length] != 0)) return NULL;
+    return path[length] ? path + length : "/";
+}
+
+static int external_root_path(const char *path) {
+    const char *relative = external_relative(path);
+    return relative && !strcmp(relative, "/");
+}
+
+static int external_image_name(const char *name, size_t length) {
+    return length == strlen(HV_SHARE_EXTERNAL_IMAGE) &&
+           !strncasecmp(name, HV_SHARE_EXTERNAL_IMAGE, length);
+}
+
+/* Check each external path component. Refuse symlinks, traversal, and the
+   backing file of the Windows disk. Missing final names may be created. */
+static int external_local_path(const char *folder, const char *relative, char *out, size_t cap) {
+    size_t n = strlen(folder);
+    if (n + 1 > cap) return -1;
+    memcpy(out, folder, n + 1);
+    int first = 1;
+    for (const char *p = relative + 1; *p;) {
+        const char *slash = strchr(p, '/');
+        size_t length = slash ? (size_t)(slash - p) : strlen(p);
+        if (!length || (length == 1 && p[0] == '.') ||
+            (length == 2 && p[0] == '.' && p[1] == '.') ||
+            (first && external_image_name(p, length)) ||
+            n + length + 2 > cap) return -1;
+        if (n == 0 || out[n - 1] != '/') out[n++] = '/';
+        memcpy(out + n, p, length);
+        n += length;
+        out[n] = 0;
+        struct stat st;
+        if (lstat(out, &st) != 0) {
+            if (errno != ENOENT || (slash && slash[1])) return -1;
+        } else if (S_ISLNK(st.st_mode) || (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) ||
+                   (slash && slash[1] && !S_ISDIR(st.st_mode))) {
+            return -1;
+        }
+        first = 0;
+        if (!slash) break;
+        p = slash + 1;
+    }
+    return 0;
+}
+
+static int local_path(const Request *r, const char *path, char *out, size_t cap) {
+    const char *relative = external_relative(path);
+    if (relative) return r->external_root ? external_local_path(r->external_root, relative, out, cap) : -1;
     int n = snprintf(out, cap, "%s%s", root, path);
     if (n < 0 || (size_t)n >= cap) return -1;
     while (n > 1 && out[n - 1] == '/') out[--n] = 0;
@@ -361,7 +447,7 @@ static int local_path(const char *path, char *out, size_t cap) {
 
 /* ---- the folder ---- */
 
-static void add_entry(Text *t, const char *url_path, const char *name, const struct stat *st, int is_root) {
+static void add_entry(Text *t, const char *url_path, const char *name, const struct stat *st, const char *quota_root) {
     int dir = S_ISDIR(st->st_mode);
     char modified[64], created[64];
     struct tm tm;
@@ -384,9 +470,9 @@ static void add_entry(Text *t, const char *url_path, const char *name, const str
     }
     adds(t, "<D:supportedlock><D:lockentry><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockentry></D:supportedlock>"
             "<D:lockdiscovery/>");
-    if (is_root) {
+    if (quota_root) {
         struct statfs fs;
-        if (statfs(root, &fs) == 0) {
+        if (statfs(quota_root, &fs) == 0) {
             addf(t, "<D:quota-available-bytes>%llu</D:quota-available-bytes><D:quota-used-bytes>%llu</D:quota-used-bytes>",
                  (unsigned long long)fs.f_bavail * fs.f_bsize, (unsigned long long)(fs.f_blocks - fs.f_bfree) * fs.f_bsize);
         }
@@ -398,23 +484,26 @@ static int do_propfind(Conn *c, Request *r) {
     if (body_discard(c, r) != 0) return -1;
     char local[PATH_MAX];
     struct stat st;
-    if (local_path(r->path, local, sizeof local) != 0 || stat(local, &st) != 0) return respond_empty(c, r, 404, "Not Found");
+    if (local_path(r, r->path, local, sizeof local) != 0 || stat(local, &st) != 0) return respond_empty(c, r, 404, "Not Found");
     Text t = {0};
     adds(&t, "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">");
     const char *slash = strrchr(r->path, '/');
-    int is_root = strcmp(r->path, "/") == 0;
-    add_entry(&t, r->path, is_root ? "Henge" : (slash && slash[1] ? slash + 1 : r->path), &st, is_root);
+    int is_external_root = external_root_path(r->path);
+    int is_root = strcmp(r->path, "/") == 0 || is_external_root;
+    add_entry(&t, r->path, is_external_root ? "External Storage" : is_root ? "Henge" :
+              (slash && slash[1] ? slash + 1 : r->path), &st, is_root ? local : NULL);
     if (S_ISDIR(st.st_mode) && r->depth != 0) {
         DIR *d = opendir(local);
         struct dirent *e;
         while (d && (e = readdir(d))) {
             if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || !strncmp(e->d_name, TEMP_PREFIX, strlen(TEMP_PREFIX))) continue;
+            if (is_external_root && external_image_name(e->d_name, strlen(e->d_name))) continue;
             char child[PATH_MAX], url[PATH_MAX];
             struct stat cs;
             if (snprintf(child, sizeof child, "%s/%s", local, e->d_name) >= (int)sizeof child) continue;
             if (snprintf(url, sizeof url, "%s%s%s", r->path, r->path[strlen(r->path) - 1] == '/' ? "" : "/", e->d_name) >= (int)sizeof url) continue;
             if (lstat(child, &cs) != 0 || !(S_ISREG(cs.st_mode) || S_ISDIR(cs.st_mode))) continue; /* no links out of the folder */
-            add_entry(&t, url, e->d_name, &cs, 0);
+            add_entry(&t, url, e->d_name, &cs, NULL);
         }
         if (d) closedir(d);
     }
@@ -435,11 +524,79 @@ static int do_proppatch(Conn *c, Request *r) {
     return rc;
 }
 
+/* A plain HTTP file browser is available when Windows' WebDAV redirector is
+   disabled or its file-size limit prevents a transfer. */
+static int external_index(Conn *c, Request *r, const char *local) {
+    DIR *directory = opendir(local);
+    if (!directory) return respond_empty(c, r, 403, "Forbidden");
+    Text html = {0};
+    adds(&html, "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">"
+                "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+                "<title>External Storage</title><style>"
+                "body{font-family:system-ui,sans-serif;max-width:820px;margin:32px auto;padding:0 20px}"
+                "a{display:block;color:#175cc5;padding:8px 0}button,input{font:inherit}"
+                "li{padding:2px 0}small{color:#666}</style><h1>External Storage</h1>"
+                "<p>Download a file or upload files into this folder.</p>"
+                "<input id=\"files\" type=\"file\" multiple><button id=\"send\">Upload</button>"
+                "<p role=\"status\" id=\"status\"></p>");
+    if (!external_root_path(r->path)) {
+        char parent[PATH_MAX];
+        snprintf(parent, sizeof parent, "%s", r->path);
+        size_t len = strlen(parent);
+        if (len && parent[len - 1] == '/') parent[len - 1] = 0;
+        char *slash = strrchr(parent, '/');
+        if (slash) {
+            slash[1] = 0;
+            adds(&html, "<a href=\""); add_url(&html, parent); adds(&html, "\">Parent folder</a>");
+        }
+    }
+    adds(&html, "<ul>");
+    struct dirent *entry;
+    while ((entry = readdir(directory))) {
+        const char *name = entry->d_name;
+        if (!strcmp(name, ".") || !strcmp(name, "..") || !strncmp(name, TEMP_PREFIX, strlen(TEMP_PREFIX)) ||
+            (external_root_path(r->path) && external_image_name(name, strlen(name)))) continue;
+        char child[PATH_MAX], url[PATH_MAX];
+        struct stat st;
+        if (snprintf(child, sizeof child, "%s/%s", local, name) >= (int)sizeof child ||
+            snprintf(url, sizeof url, "%s%s%s", r->path, r->path[strlen(r->path) - 1] == '/' ? "" : "/", name)
+                >= (int)sizeof url ||
+            lstat(child, &st) != 0 || (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))) continue;
+        adds(&html, "<li><a href=\"");
+        add_url(&html, url);
+        if (S_ISDIR(st.st_mode)) adds(&html, "/");
+        adds(&html, S_ISDIR(st.st_mode) ? "\">" : "\" download>");
+        add_xml(&html, name);
+        if (S_ISDIR(st.st_mode)) adds(&html, "/");
+        adds(&html, "</a>");
+        if (S_ISREG(st.st_mode)) addf(&html, "<small>%lld bytes</small>", (long long)st.st_size);
+        adds(&html, "</li>");
+    }
+    closedir(directory);
+    adds(&html, "</ul><script>"
+                "const base=location.pathname.replace(/\\/?$/,'/'),btn=document.getElementById('send'),"
+                "status=document.getElementById('status');"
+                "btn.onclick=async()=>{btn.disabled=true;try{"
+                "for(const f of document.getElementById('files').files){"
+                "const url=base+encodeURIComponent(f.name);"
+                "let prior=await fetch(url,{method:'HEAD',cache:'no-store'});"
+                "if(prior.ok&&!confirm('Replace '+f.name+'?'))continue;"
+                "status.textContent='Uploading '+f.name;"
+                "const r=await fetch(url,{method:'PUT',body:f});"
+                "if(!r.ok)throw Error(f.name+' ('+r.status+')');}"
+                "location.reload();}catch(e){status.textContent='Upload failed: '+e.message;}finally{btn.disabled=false;}};"
+                "</script></html>");
+    int rc = respond(c, r, 200, "OK", "Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\n",
+                     html.s, html.len);
+    free(html.s);
+    return rc;
+}
+
 static int do_get(Conn *c, Request *r) {
     if (body_discard(c, r) != 0) return -1;
     char local[PATH_MAX];
     struct stat st;
-    if (local_path(r->path, local, sizeof local) != 0) return respond_empty(c, r, 404, "Not Found");
+    if (local_path(r, r->path, local, sizeof local) != 0) return respond_empty(c, r, 404, "Not Found");
     int fd = open(local, O_RDONLY | O_NOFOLLOW);
     if (fd < 0 || fstat(fd, &st) != 0) {
         if (fd >= 0) close(fd);
@@ -447,6 +604,7 @@ static int do_get(Conn *c, Request *r) {
     }
     if (S_ISDIR(st.st_mode)) {
         close(fd);
+        if (r->external_root) return external_index(c, r, local);
         return respond_empty(c, r, 405, "Method Not Allowed");
     }
     long long from = 0, to = st.st_size - 1;
@@ -458,7 +616,7 @@ static int do_get(Conn *c, Request *r) {
             from = r->range_from;
             if (r->range_to >= 0 && r->range_to < to) to = r->range_to;
         }
-        if (from >= st.st_size && st.st_size > 0) {
+        if (from >= st.st_size || from > to) {
             close(fd);
             char h[80];
             snprintf(h, sizeof h, "Content-Range: bytes */%lld\r\n", (long long)st.st_size);
@@ -474,15 +632,17 @@ static int do_get(Conn *c, Request *r) {
     char head[1024];
     int n = snprintf(head, sizeof head,
                      "HTTP/1.1 %s\r\nServer: Henge\r\nContent-Length: %lld\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\n"
-                     "Last-Modified: %s\r\nETag: \"%llx-%llx\"\r\n",
+                     "X-Content-Type-Options: nosniff\r\nLast-Modified: %s\r\nETag: \"%llx-%llx\"\r\n",
                      partial ? "206 Partial Content" : "200 OK", len, modified, (unsigned long long)st.st_size,
                      (unsigned long long)st.st_mtimespec.tv_sec);
     if (partial) n += snprintf(head + n, sizeof head - (size_t)n, "Content-Range: bytes %lld-%lld/%lld\r\n", from, to, (long long)st.st_size);
+    if (r->external_root) n += snprintf(head + n, sizeof head - (size_t)n, "Content-Disposition: attachment\r\n");
     n += snprintf(head + n, sizeof head - (size_t)n, "%s\r\n", r->close ? "Connection: close\r\n" : "");
     int rc = send_all(c->fd, head, (size_t)n);
     if (rc == 0 && strcmp(r->method, "HEAD") != 0) {
         static const size_t piece = 256 * 1024;
         char *buf = malloc(piece);
+        if (!buf) { close(fd); return -1; }
         long long at = from, left = len;
         while (rc == 0 && left > 0) {
             ssize_t got = pread(fd, buf, (size_t)left < piece ? (size_t)left : piece, at);
@@ -502,7 +662,7 @@ static int do_get(Conn *c, Request *r) {
 static int do_put(Conn *c, Request *r) {
     char local[PATH_MAX], temp[PATH_MAX];
     struct stat st;
-    if (local_path(r->path, local, sizeof local) != 0) {
+    if (local_path(r, r->path, local, sizeof local) != 0) {
         body_discard(c, r);
         return respond_empty(c, r, 403, "Forbidden");
     }
@@ -527,12 +687,17 @@ static int do_put(Conn *c, Request *r) {
     body_ready(c, r);
     static const size_t piece = 256 * 1024;
     char *buf = malloc(piece);
+    if (!buf) {
+        close(fd);
+        if (!r->external_root || external_available_locked()) unlink(temp);
+        return -1;
+    }
     int full = 0;
     for (;;) {
         ssize_t got = body_read(c, r, buf, piece);
         if (got < 0) { /* the client went away: no response to give */
             close(fd);
-            unlink(temp);
+            if (!r->external_root || external_available_locked()) unlink(temp);
             free(buf);
             return -1;
         }
@@ -550,7 +715,10 @@ static int do_put(Conn *c, Request *r) {
         }
     }
     free(buf);
-    close(fd);
+    if (r->external_root && !full && fsync(fd) != 0) full = 1;
+    if (close(fd) != 0) full = 1;
+    if (r->external_root && !external_available_locked())
+        return respond_empty(c, r, 503, "External Storage Unavailable");
     if (full || rename(temp, local) != 0) {
         unlink(temp);
         return respond_empty(c, r, 507, "Insufficient Storage");
@@ -568,7 +736,8 @@ static int remove_path(const char *local) {
 static int do_delete(Conn *c, Request *r) {
     if (body_discard(c, r) != 0) return -1;
     char local[PATH_MAX];
-    if (strcmp(r->path, "/") == 0 || local_path(r->path, local, sizeof local) != 0) return respond_empty(c, r, 403, "Forbidden");
+    if (strcmp(r->path, "/") == 0 || external_root_path(r->path) ||
+        local_path(r, r->path, local, sizeof local) != 0) return respond_empty(c, r, 403, "Forbidden");
     if (remove_path(local) != 0) return errno == ENOENT ? respond_empty(c, r, 404, "Not Found") : respond_empty(c, r, 403, "Forbidden");
     return respond_empty(c, r, 204, "No Content");
 }
@@ -576,7 +745,7 @@ static int do_delete(Conn *c, Request *r) {
 static int do_mkcol(Conn *c, Request *r) {
     if (body_discard(c, r) != 0) return -1;
     char local[PATH_MAX];
-    if (local_path(r->path, local, sizeof local) != 0) return respond_empty(c, r, 403, "Forbidden");
+    if (local_path(r, r->path, local, sizeof local) != 0) return respond_empty(c, r, 403, "Forbidden");
     if (mkdir(local, 0755) == 0) return respond_empty(c, r, 201, "Created");
     if (errno == EEXIST) return respond_empty(c, r, 405, "Method Not Allowed");
     if (errno == ENOENT) return respond_empty(c, r, 409, "Conflict");
@@ -587,14 +756,40 @@ static int do_move_copy(Conn *c, Request *r, int move) {
     if (body_discard(c, r) != 0) return -1;
     char from[PATH_MAX], to[PATH_MAX];
     struct stat st;
-    if (!r->destination[0] || strcmp(r->path, "/") == 0 || local_path(r->path, from, sizeof from) != 0 ||
-        local_path(r->destination, to, sizeof to) != 0)
+    if (!r->destination[0] || strcmp(r->path, "/") == 0 || strcmp(r->destination, "/") == 0 ||
+        external_root_path(r->path) || external_root_path(r->destination) ||
+        local_path(r, r->path, from, sizeof from) != 0 ||
+        local_path(r, r->destination, to, sizeof to) != 0)
         return respond_empty(c, r, 400, "Bad Request");
     if (stat(from, &st) != 0) return respond_empty(c, r, 404, "Not Found");
     int existed = stat(to, &st) == 0;
     if (existed && !r->overwrite) return respond_empty(c, r, 412, "Precondition Failed");
-    if (existed && strcmp(from, to) != 0 && remove_path(to) != 0) return respond_empty(c, r, 403, "Forbidden");
-    int rc = move ? rename(from, to) : copyfile(from, to, NULL, COPYFILE_ALL | COPYFILE_RECURSIVE);
+    if (!strcmp(from, to)) return respond_empty(c, r, 204, "No Content");
+    int rc;
+    if (r->external_root) {
+        /* Preserve the previous destination if an external device disappears
+           during a copy or rename. Copy to a sibling temporary directory. */
+        if (!external_available_locked())
+            return respond_empty(c, r, 503, "External Storage Unavailable");
+        if (move) rc = rename(from, to);
+        else {
+            char temp[PATH_MAX], copy[PATH_MAX];
+            size_t dirlen = (size_t)(strrchr(to, '/') - to);
+            if (snprintf(temp, sizeof temp, "%.*s/" TEMP_PREFIX "XXXXXX", (int)dirlen, to) >= (int)sizeof temp ||
+                !mkdtemp(temp)) return respond_empty(c, r, 507, "Insufficient Storage");
+            if (snprintf(copy, sizeof copy, "%s/item", temp) >= (int)sizeof copy) rc = -1;
+            else {
+                rc = copyfile(from, copy, NULL, COPYFILE_DATA | COPYFILE_RECURSIVE | COPYFILE_NOFOLLOW_SRC);
+                if (!external_available_locked())
+                    return respond_empty(c, r, 503, "External Storage Unavailable");
+                if (!rc) rc = rename(copy, to);
+            }
+            if (external_available_locked()) removefile(temp, NULL, REMOVEFILE_RECURSIVE);
+        }
+    } else {
+        if (existed && remove_path(to) != 0) return respond_empty(c, r, 403, "Forbidden");
+        rc = move ? rename(from, to) : copyfile(from, to, NULL, COPYFILE_ALL | COPYFILE_RECURSIVE);
+    }
     if (rc != 0) return errno == ENOENT ? respond_empty(c, r, 409, "Conflict") : respond_empty(c, r, 403, "Forbidden");
     return existed ? respond_empty(c, r, 204, "No Content") : respond_empty(c, r, 201, "Created");
 }
@@ -612,7 +807,7 @@ static int do_lock(Conn *c, Request *r) {
     int status = 200;
     char local[PATH_MAX];
     struct stat st;
-    if (local_path(r->path, local, sizeof local) != 0) return respond_empty(c, r, 403, "Forbidden");
+    if (local_path(r, r->path, local, sizeof local) != 0) return respond_empty(c, r, 403, "Forbidden");
     if (stat(local, &st) != 0) { /* locking a name that isn't there makes an empty file */
         int fd = open(local, O_CREAT | O_WRONLY, 0644);
         if (fd < 0) return respond_empty(c, r, 409, "Conflict");
@@ -869,8 +1064,7 @@ static int read_request(Conn *c, Request *r) {
     return 1;
 }
 
-static int handle(Conn *c, Request *r) {
-    if (!strncmp(r->path, "/.henge/", 8)) return serve_henge(c, r);
+static int handle_files(Conn *c, Request *r) {
     const char *m = r->method;
     if (!strcmp(m, "OPTIONS")) {
         if (body_discard(c, r) != 0) return -1;
@@ -892,6 +1086,57 @@ static int handle(Conn *c, Request *r) {
     }
     if (body_discard(c, r) != 0) return -1;
     return respond_empty(c, r, 405, "Method Not Allowed");
+}
+
+typedef struct {
+    Conn *connection;
+    Request *request;
+} ExternalRequest;
+
+static int coordinated_request(void *opaque) {
+    ExternalRequest *request = opaque;
+    if (!external_available_locked()) return -2;
+    return handle_files(request->connection, request->request);
+}
+
+static int handle(Conn *c, Request *r) {
+    int external = external_relative(r->path) != NULL;
+    int destination_external = r->destination[0] && external_relative(r->destination) != NULL;
+    if (r->destination[0] && external != destination_external) {
+        if (body_discard(c, r) != 0) return -1;
+        return respond_empty(c, r, 403, "Forbidden");
+    }
+    if (!external) {
+        if (!strncmp(r->path, "/.henge/", 8)) return serve_henge(c, r);
+        return handle_files(c, r);
+    }
+
+    pthread_rwlock_rdlock(&external_mu);
+    int result = -2;
+    if (external_available_locked()) {
+        r->external_root = external_folder;
+        char source[PATH_MAX], destination[PATH_MAX];
+        if (local_path(r, r->path, source, sizeof source) == 0 &&
+            (!r->destination[0] || local_path(r, r->destination, destination, sizeof destination) == 0)) {
+            int writing = strcmp(r->method, "GET") && strcmp(r->method, "HEAD") &&
+                          strcmp(r->method, "PROPFIND") && strcmp(r->method, "OPTIONS");
+            ExternalRequest request = {c, r};
+            if (external_coordinator && strcmp(r->method, "OPTIONS"))
+                result = external_coordinator(source, r->destination[0] ? destination : NULL,
+                                              writing, coordinated_request, &request);
+            else result = coordinated_request(&request);
+        } else {
+            result = -3;
+        }
+        r->external_root = NULL;
+    }
+    pthread_rwlock_unlock(&external_mu);
+    if (result == -2 || result == -3) {
+        if (body_discard(c, r) != 0) return -1;
+        return result == -2 ? respond_empty(c, r, 503, "External Storage Unavailable") :
+                              respond_empty(c, r, 403, "Forbidden");
+    }
+    return result;
 }
 
 static void *connection(void *arg) {
@@ -928,6 +1173,9 @@ static void *listener(void *arg) {
         }
         int on = 1;
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+        struct timeval timeout = {.tv_sec = 60};
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
         Conn *c = calloc(1, sizeof *c);
         c->fd = fd;
         pthread_t t;

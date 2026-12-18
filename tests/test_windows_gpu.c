@@ -468,8 +468,28 @@ int main(void) {
     assert(v->pci.config[0] == 0xf4 && v->pci.config[2] == 0x50 && v->pci.config[3] == 0x10);
     assert((v->features & 31) == 27 && v->pci.config[0x71] == 0x84 && v->pci.config[0x87] == 8 &&
            v->pci.config[0x89] == 1);
+    /* The Windows 3D driver requests config vector 0 before queue setup,
+       including when the INF uses legacy interrupts. */
+    assert(v->pci.msix_nvec == 3 && !hv_pci_msix_enabled(&v->pci));
+    assert(v->pci.bar_read(&v->pci, 4, 0x10, 2) == UINT16_MAX);
+    v->pci.bar_write(&v->pci, 4, 0x10, 0, 2);
+    assert(v->pci.bar_read(&v->pci, 4, 0x10, 2) == 0);
+    v->pci.bar_write(&v->pci, 4, 0x16, 1, 2);
+    v->pci.bar_write(&v->pci, 4, 0x1a, 2, 2);
+    assert(v->pci.bar_read(&v->pci, 4, 0x1a, 2) == 2);
+    v->pci.bar_write(&v->pci, 4, 0x1a, 3, 2);
+    assert(v->pci.bar_read(&v->pci, 4, 0x1a, 2) == UINT16_MAX);
     Window *ecam = &windows[0];
     uint64_t cfg = UINT64_C(1) << 15;
+    /* A masked MSI-X interrupt remains pending until the vector is unmasked. */
+    v->pci.bar_write(&v->pci, 4, 0x1a, 2, 2);
+    ecam->write(ecam->cookie, cfg + v->pci.msix_cap + 2, 0x8002, 2);
+    assert(hv_pci_msix_enabled(&v->pci));
+    hv_virtio_interrupt_queue(v, 1);
+    assert(v->pci.msix_pba == (UINT64_C(1) << 2) && !irq_level);
+    assert(v->pci.bar_read(&v->pci, 4, 0x1000, 1) == 1);
+    ecam->write(ecam->cookie, cfg + v->pci.msix_cap + 2, 2, 2);
+    assert(!hv_pci_msix_enabled(&v->pci));
     ecam->write(ecam->cookie, cfg + 0x10, 0, 4);
     ecam->write(ecam->cookie, cfg + 0x14, WINVIRT_PCIE_HIGH_PA >> 32, 4);
     ecam->write(ecam->cookie, cfg + 4, 6, 2);
@@ -870,6 +890,8 @@ int main(void) {
     assert(hv_virtio_gpu_has_work(g));
     poll_device(g);
     assert(v->status == 0 && fake.resets == 1);
+    assert(v->pci.bar_read(&v->pci, 4, 0x10, 2) == UINT16_MAX);
+    assert(v->pci.bar_read(&v->pci, 4, 0x1a, 2) == UINT16_MAX);
     fake.done(fake.cookie, fake.ctx, fake.ring, fake.token);
     assert(!hv_virtio_gpu_has_work(g));
     poll_device(g);

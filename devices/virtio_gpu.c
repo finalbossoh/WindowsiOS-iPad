@@ -58,6 +58,10 @@ struct HvVirtioGpu {
     uint64_t allocated, next_fence;
     uint64_t control_requests;
     uint64_t control_errors;
+    uint64_t submissions, submitted_bytes, readbacks;
+    void (*wake)(void *);
+    void *wake_opaque;
+    unsigned interrupt_pending;
     uint32_t last_command;
     uint32_t last_failed_command, last_error;
     uint8_t *command_buffer;
@@ -173,6 +177,7 @@ static void readback_scanout(HvVirtioGpu *g) {
         g->last_error = BAD;
         return;
     }
+    g->readbacks++;
     publish_scanout(g, (WinFrameRect){0});
 }
 /* The mappings are sorted by offset and do not overlap. */
@@ -296,7 +301,7 @@ static void complete(HvVirtioGpu *g, const HvVirtqElem *e, const void *data, uin
         if (e->seg[i].write)
             hv_dma_written(g->vio.m, e->seg[i].addr, e->seg[i].len);
     hv_virtq_push(&g->vio, 0, e, wrote);
-    hv_virtio_interrupt(&g->vio);
+    g->interrupt_pending |= 1u;
 }
 static void fence_done(void *cookie, uint32_t ctx, uint32_t ring, uint64_t token) {
     HvVirtioGpu *g = cookie;
@@ -313,8 +318,10 @@ static void fence_done(void *cookie, uint32_t ctx, uint32_t ring, uint64_t token
             break;
         }
     pthread_mutex_unlock(&g->fence_mu);
-    if (completed && hv_self != m->cpu)
-        hv_machine_wake(m);
+    if (completed) {
+        if (g->wake) g->wake(g->wake_opaque);
+        else if (hv_self != m->cpu) hv_machine_wake(m);
+    }
 }
 static void retire(HvVirtioGpu *g) {
     pthread_mutex_lock(&g->fence_mu);
@@ -819,7 +826,10 @@ static uint32_t command(HvVirtioGpu *g, const uint8_t *p, size_t n, uint8_t *out
             return BAD_CONTEXT;
         if (!a || a % 4 || a > n - 32)
             return BAD_PARAMETER;
-        return g->backend.submit(g->backend.opaque, ctx, (void *)(p + 32), a) ? BAD : OK;
+        if (g->backend.submit(g->backend.opaque, ctx, (void *)(p + 32), a)) return BAD;
+        g->submissions++;
+        g->submitted_bytes += a;
+        return OK;
     case 0x208: {
         NEED(40);
         RES(a);
@@ -900,7 +910,7 @@ static void drain_queue(HvVirtio *v, int qi) {
                 }
             }
             hv_virtq_push(v, 1, &e, 0);
-            hv_virtio_interrupt(v);
+            g->interrupt_pending |= 2u;
             continue;
         }
         uint64_t readable = 0;
@@ -1009,6 +1019,7 @@ static void bar_write(HvPciDev *d, int bar, uint64_t off, uint64_t value, unsign
 }
 static void perform_reset(HvVirtio *v) {
     HvVirtioGpu *g = v->dev;
+    g->interrupt_pending = 0;
     clear_scanout(g);
     g->cursor_id = 0;
     g->cursor_revision++;
@@ -1033,12 +1044,16 @@ static void perform_reset(HvVirtio *v) {
 }
 static void notify(HvVirtio *v, int qi) {
     (void)qi;
-    /* CPU 0 owns the renderer. A doorbell from a secondary vCPU must reach it
-     * even when CPU 0 is waiting for an interrupt. */
-    if (hv_self != v->m->cpu)
+    HvVirtioGpu *g = v->dev;
+    if (g->wake) g->wake(g->wake_opaque);
+    else if (hv_self != v->m->cpu)
         hv_machine_wake(v->m);
 }
-static void reset(HvVirtio *v) { ((HvVirtioGpu *)v->dev)->reset_pending = 1; }
+static void reset(HvVirtio *v) {
+    HvVirtioGpu *g = v->dev;
+    g->reset_pending = 1;
+    if (g->wake) g->wake(g->wake_opaque);
+}
 static void config_write(HvVirtio *v, uint32_t off, uint64_t value, unsigned size) {
     if (off == 4 && size == 4)
         w32(v->config, u32(v->config) & ~(uint32_t)value);
@@ -1097,6 +1112,11 @@ HvVirtioGpu *hv_virtio_gpu_create(HvMachine *m, HvPcie *p, WinGpuBackend *backen
     c[5] = 1;
     w32(c + 12, (uint32_t)HV_GPU_HOSTMEM_SIZE);
     w32(c + 20, (uint32_t)(HV_GPU_HOSTMEM_SIZE >> 32));
+    /* The signed WDDM driver assigns configuration vector zero before it
+       creates queues, even with INTx selected. Advertise and implement the
+       MSI-X table; only deliver MSI-X if PCI enables it. */
+    hv_pci_add_bar(&g->vio.pci, 2, 0x1000, 0);
+    hv_pci_add_msix(&g->vio.pci, 0xa0, 2, 0, 0x800, 3);
     if (hv_pcie_attach(p, &g->vio.pci) < 0) {
         pthread_mutex_destroy(&g->fence_mu);
         free(g);
@@ -1117,11 +1137,16 @@ int hv_virtio_gpu_has_work(HvVirtioGpu *g) {
            (hv_virtq_has_available(&g->vio, 0) || hv_virtq_has_available(&g->vio, 1));
 }
 
+void hv_virtio_gpu_set_wakeup(HvVirtioGpu *g, void (*wake)(void *), void *opaque) {
+    g->wake_opaque = opaque;
+    g->wake = wake;
+}
+
 void hv_virtio_gpu_poll(HvVirtioGpu *g) {
     if (!g)
         return;
-    /* All GL calls stay on the CPU 0 host thread. Notifying from another
-     * vCPU only posts work, so EGL contexts never migrate while current. */
+    /* All GL calls stay on the designated renderer owner. The guest
+       doorbell only signals work, so EGL contexts never migrate. */
     g->backend.poll(g->backend.opaque);
     if (g->reset_pending) {
         perform_reset(&g->vio);
@@ -1140,6 +1165,11 @@ void hv_virtio_gpu_poll(HvVirtioGpu *g) {
         schedule_scanout_fence(g);
         retire(g);
         readback_scanout(g);
+    }
+    if (g->interrupt_pending) {
+        for (unsigned q = 0; q < g->vio.nq; q++)
+            if (g->interrupt_pending & (1u << q)) hv_virtio_interrupt_queue(&g->vio, q);
+        g->interrupt_pending = 0;
     }
 }
 void hv_virtio_gpu_destroy(HvVirtioGpu *g) {
@@ -1178,16 +1208,24 @@ void hv_virtio_gpu_revisions(const HvVirtioGpu *g, uint64_t *scanout, uint64_t *
 }
 
 void hv_virtio_gpu_get_stats(const HvVirtioGpu *g, HvVirtioGpuStats *stats) {
+    unsigned contexts = 0;
+    for (unsigned i = 0; i < MAX_CTX; i++) contexts += g->contexts[i] != 0;
     *stats = (HvVirtioGpuStats){
         .control_requests = g->control_requests,
         .control_errors = g->control_errors,
+        .submissions = g->submissions,
+        .submitted_bytes = g->submitted_bytes,
+        .readbacks = g->readbacks,
         .device_status = g->vio.status,
         .last_command = g->last_command,
         .last_failed_command = g->last_failed_command,
         .last_error = g->last_error,
         .pending_fences = g->pending_count,
+        .active_contexts = contexts,
         .scanout = g->scanout,
         .scanout_ready = g->frame_ready && !g->reset_pending,
+        .native_texture = g->texture != NULL,
+        .dedicated_worker = g->wake != NULL,
         .scanout_revision = g->scanout_revision,
     };
 }

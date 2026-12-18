@@ -241,6 +241,78 @@ static void test_large_tlb_flush(void) {
     *ram = (HvRam){0};
 }
 
+static void test_full_tlb_flush(void) {
+    static uint8_t memory[24u << 20];
+    static uint8_t code_pages[sizeof memory / 4096];
+    machine.nram = 1;
+    machine.ram[0] = (HvRam){.pa = 4096, .size = sizeof memory, .host = memory,
+                             .code_pages = code_pages, .readonly = 1};
+    for (unsigned layout = 0; layout < 2; layout++) {
+        hv_tlb_tmajor = layout;
+        hv_tlb_flush(&cpu);
+        for (unsigned count = 32; count < 6000; count += 5000) {
+            for (unsigned i = 0; i < count; i++) {
+                uint64_t pa;
+                assert(!hv_mmu_access(&cpu, 4096ull + (uint64_t)i * 4096, HV_ACC_READ, 0, &pa));
+            }
+            if (getenv("HV_BENCH_CPU") && count == 32) {
+                clock_t elapsed = 0;
+                for (unsigned round = 0; round < 1000; round++) {
+                    for (unsigned i = 0; i < count; i++) {
+                        uint64_t pa;
+                        assert(!hv_mmu_access(&cpu, 4096ull + (uint64_t)i * 4096, HV_ACC_READ, 0, &pa));
+                    }
+                    clock_t start = clock();
+                    hv_tlb_flush(&cpu);
+                    elapsed += clock() - start;
+                }
+                printf("1000 full TLB flushes with 32 mapped pages, layout %u: %.3f ms\n",
+                       layout, 1000.0 * elapsed / CLOCKS_PER_SEC);
+            }
+            hv_tlb_flush(&cpu);
+            for (unsigned i = 0; i < HV_TLB_SIZE * 4; i++) {
+                assert(cpu.tlb[i].read_tag == HV_TLB_INVALID);
+                assert(cpu.tlb[i].write_tag == HV_TLB_INVALID);
+                assert(cpu.tlb[i].exec_tag == HV_TLB_INVALID);
+            }
+        }
+    }
+    machine.nram = 0;
+    machine.ram[0] = (HvRam){0};
+    hv_tlb_tmajor = 0;
+    hv_tlb_flush(&cpu);
+}
+
+static void test_cross_page_chains(void) {
+    const uint32_t count = 100000;
+    const uint64_t target = UINT64_C(0x40000000);
+    uint64_t collision = target + 4096;
+    while (hv_xchain_bucket(collision) != hv_xchain_bucket(target)) collision += 4096;
+    machine.slot_xpa = calloc(count, sizeof *machine.slot_xpa);
+    machine.xchain_next = calloc(count, sizeof *machine.xchain_next);
+    assert(machine.slot_xpa && machine.xchain_next);
+    for (uint32_t i = 0; i < count; i++) {
+        uint64_t page = i == 0 || i == count - 1 ? target : target + ((uint64_t)i + 1) * 4096;
+        if (i == 1) page = collision;
+        else if (page == collision) page += (uint64_t)count * 4096;
+        hv_xchain_link(&machine, i, page);
+    }
+    uint32_t *cursor = &machine.xchain_head[hv_xchain_bucket(target)];
+    assert(hv_xchain_take(&machine, target, &cursor) == count - 1);
+    assert(hv_xchain_take(&machine, target, &cursor) == 0);
+    assert(hv_xchain_take(&machine, target, &cursor) == UINT32_MAX);
+    assert(machine.slot_xpa[1] == (collision | 1));
+    hv_xchain_link(&machine, 0, collision);
+    cursor = &machine.xchain_head[hv_xchain_bucket(collision)];
+    assert(hv_xchain_take(&machine, collision, &cursor) == 0);
+    assert(hv_xchain_take(&machine, collision, &cursor) == 1);
+    memset(machine.xchain_head, 0, sizeof machine.xchain_head);
+    free(machine.slot_xpa);
+    free(machine.xchain_next);
+    machine.slot_xpa = NULL;
+    machine.xchain_next = NULL;
+}
+
 static void benchmark(void) {
     const int rounds = 2000;
     clock_t start = clock();
@@ -285,6 +357,8 @@ int main(void) {
     test_cpu_counts();
     test_write_hints();
     test_large_tlb_flush();
+    test_full_tlb_flush();
+    test_cross_page_chains();
     test_invalidation();
     test_page_set();
     if (getenv("HV_BENCH_CPU")) benchmark();

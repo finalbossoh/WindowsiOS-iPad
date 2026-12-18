@@ -12,6 +12,9 @@ static uint8_t memory[64u << 10];
 static uint8_t code_pages[sizeof memory / (1 << HV_TLB_PAGE_BITS)];
 static uint8_t image[1u << 20];
 static unsigned writes;
+static unsigned flushes;
+static int flush_error;
+static uint32_t io_flags;
 static const void *last_write_source;
 static int read_spans, write_spans, dma_writes;
 static uint64_t dma_bytes;
@@ -73,7 +76,7 @@ int hv_disk_writev(HvDisk *disk, uint64_t off, struct iovec *spans, int count) {
     return 0;
 }
 
-int hv_disk_flush(HvDisk *disk) { (void)disk; return 0; }
+int hv_disk_flush(HvDisk *disk) { (void)disk; flushes++; return flush_error; }
 
 int hv_machine_add_mmio(HvMachine *m, uint64_t pa, uint64_t size, void *opaque,
                         uint64_t (*read)(void *, uint64_t, unsigned),
@@ -92,7 +95,7 @@ static unsigned submit(HvNvme *nv, uint8_t opcode, uint64_t lba, uint32_t bytes,
                        uint64_t prp1, uint64_t prp2) {
     uint16_t entry = nv->sq[1].tail;
     uint8_t *command = memory + entry * 64;
-    uint32_t nsid = 1, nlb = bytes / 512 - 1;
+    uint32_t nsid = 1, nlb = (bytes / 512 - 1) | io_flags;
     command[0] = opcode;
     memcpy(command + 4, &nsid, sizeof nsid);
     memcpy(command + 24, &prp1, sizeof prp1);
@@ -204,8 +207,17 @@ int main(void) {
     assert(submit(nv, 8, 0, 512, 0, 0) == 0x20);
     assert(submit(nv, 2, 0, 512, data_pa, 0) == 0);
     assert(writes - before == 3 && !memcmp(image, memory + 0x4000, 512));
+    disk.readonly = 0;
+    disk.external = 1;
+    io_flags = 1u << 30; /* FUA */
+    assert(submit(nv, 1, 0, 512, data_pa, 0) == 0 && flushes == 1);
+    assert(submit(nv, 8, 0, 512, 0, 0) == 0 && flushes == 2);
+    flush_error = -1;
+    assert(submit(nv, 1, 0, 512, data_pa, 0) == 4 && flushes == 3);
+    io_flags = 0;
+    assert(submit(nv, 1, 0, 512, data_pa, 0) == 0 && flushes == 3);
     hv_nvme_destroy(nv);
     assert(!bus.dev[0]);
-    puts("PASS: NVMe direct reads, chained PRPs, writes, batched zeroing and read-only media");
+    puts("PASS: NVMe direct reads, chained PRPs, writes, batched zeroing, read-only media and external FUA");
     return 0;
 }

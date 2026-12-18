@@ -7,7 +7,18 @@
    at HV_SHARE_ADDR, port 80, which the network hands to the Unix socket. Returns 0, or -1 if the socket
    can't be made. agent is the gzipped helper that runs inside macOS, served to the guest; it may be NULL. */
 #define HV_SHARE_ADDR "10.0.2.4"
+#define HV_SHARE_EXTERNAL_PATH "/.henge/external"
+#define HV_SHARE_EXTERNAL_IMAGE "WindowsiOS-ExternalDisk.img"
 int hv_share_start(const char *folder, const char *socket_path, const char *agent);
+
+/* The app holds the selected folder's security scope until the setter returns.
+   Coordination returns -2 if it could not begin the request. */
+typedef int (*HvShareOperation)(void *opaque);
+typedef int (*HvShareCoordinator)(const char *source, const char *destination, int writing,
+                                  HvShareOperation operation, void *opaque);
+int hv_share_set_external_folder(const char *folder, HvShareCoordinator coordinator);
+/* 1: the same folder is mounted, 0: unavailable, -1: configuration busy. */
+int hv_share_external_available(void);
 
 /* The device's clipboard, for the guest to pick up. */
 void hv_share_set_clipboard(const char *text);

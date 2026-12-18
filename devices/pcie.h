@@ -9,6 +9,7 @@
    64-bit high MMIO windows, legacy INTx (direct or GPEX swizzled), PCIe cap, and MSI-X. */
 #define HV_PCI_SLOTS 32
 #define HV_PCI_MAX_MSIX 32
+#define HV_PCI_BAR_CACHE_SIZE 64
 
 struct HvPcie;
 
@@ -55,6 +56,12 @@ typedef struct HvPcie {
     HvPciDev bridge;
     uint64_t mmio_base, mmio_size;
     uint64_t high_mmio_base, high_mmio_size;
+    /* Cached BAR decoding by 4 KiB physical page. ECAM changes retire it. */
+    struct {
+        HvPciDev *device;
+        uint64_t page, base;
+        uint8_t slot, bar;
+    } bar_cache[HV_PCI_BAR_CACHE_SIZE];
 } HvPcie;
 
 HvPcie *hv_pcie_create(HvMachine *m, HvGic *gic, uint64_t ecam_pa, uint64_t ecam_size, uint64_t mmio_pa,

@@ -6,8 +6,9 @@ struct SessionView: View {
     @ObservedObject var vm: VMViewModel
     @AppStorage("winios.nativeDisplayResolution") private var nativeDisplayResolution = false
     @State private var showRecoveryHelp = false
+    @State private var showExternalStorage = false
     private let uiHaptic = UIImpactFeedbackGenerator(style: .light)
-    private var hardwareInputEnabled: Bool { vm.isVMRunning && vm.activeSafariURL == nil }
+    private var hardwareInputEnabled: Bool { vm.isVMRunning && vm.activeSafariURL == nil && !showExternalStorage }
 
     var body: some View {
         GeometryReader { geo in
@@ -88,7 +89,10 @@ struct SessionView: View {
             Button("Open Task Manager", action: openTaskManager)
             Button("Close", role: .cancel) {}
         } message: {
-            Text("In Task Manager select Run new task, then Browse to the WINIOSHELP drive. Run Install-GPU.cmd with administrative privileges to install the 3D driver. Restart Windows. If the taskbar is missing, run Recover-Desktop.cmd. If you cannot sign in, use Install-GPU-Offline.cmd from Windows Recovery Environment (see README.txt on WINIOSHELP).")
+            Text("In Task Manager select Run new task, then Browse to the WINIOSHELP drive. Run Install-GPU.cmd with administrative privileges and restart to install the 3D driver. Use Recover-Desktop.cmd for a missing taskbar, or Install-GPU-Offline.cmd from Windows Recovery Environment. Run Extend-System-Disk.cmd as Administrator after growing the system image.")
+        }
+        .sheet(isPresented: $showExternalStorage) {
+            ExternalStorageView(vm: vm)
         }
         .ignoresSafeArea()
         .statusBarHidden(true)
@@ -558,7 +562,11 @@ struct SessionView: View {
 
                 Menu {
                     if vm.direct3DEnabled {
-                        Text(vm.guestGPUDriverReady ? "3D driver active" : "3D driver pending")
+                        if vm.guestGPUDriverReady {
+                            Text(vm.guestGPUSubmissions > 0 ? "3D commands active" : "3D driver ready · no 3D submissions yet")
+                        } else {
+                            Text("3D driver pending")
+                        }
                     }
                     Button("Windows Task Manager", systemImage: "waveform.path.ecg", action: openTaskManager)
                     Button("Open Windows drives", systemImage: "externaldrive") {
@@ -571,6 +579,9 @@ struct SessionView: View {
                     }
                     Button("Recovery tools", systemImage: "wrench.and.screwdriver") {
                         showRecoveryHelp = true
+                    }
+                    Button("External storage", systemImage: "externaldrive") {
+                        showExternalStorage = true
                     }
                     Button("Windows Security Screen", systemImage: "lock.shield") {
                         WinIOSBridge.shared.sendKeyCombo(withModifiers: [NSNumber(value: 0xe0), NSNumber(value: 0xe2)], key: 0x4c)
@@ -701,6 +712,10 @@ struct SessionView: View {
             if !vm.isUnpacking && !vm.isStarting {
                 if UIDevice.current.userInterfaceIdiom == .pad {
                     guestHardwareControls
+                    Button("External storage", systemImage: "externaldrive") {
+                        showExternalStorage = true
+                    }
+                    .font(.footnote)
                 }
                 if vm.direct3DRuntimeInstalled {
                     Toggle("Direct3D 11 (experimental)", isOn: $vm.direct3DEnabled)
@@ -742,6 +757,7 @@ struct SessionView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .disabled(vm.externalStorageBusy || vm.externalDiskInUse)
                 }
             }
         }

@@ -59,6 +59,7 @@ typedef struct HvBlock {
 #define HV_MAX_MMIO 48
 #define HV_BLOCK_HASH (1 << 21) /* one bucket per block: chains are walked on every front-cache miss */
 #define HV_TRANSLATION_LOCKS 256
+#define HV_XCHAIN_BUCKETS (1u << 16)
 #define HV_JC_BITS 16
 #define HV_MAX_BLOCKS (3 << 20) /* a macOS boot runs well over a million distinct blocks; a full flush retranslates them all */
 #define HV_PROF_RING (1 << 16)
@@ -236,9 +237,10 @@ typedef struct HvMachine {
     /* Exits to another page (see put_branch_exit): the host addend the target
        page's TLB entry must hold for the exit to go straight to the chained
        block (0: a same-page exit), and once chained, the target's physical page
-       (| 1) so that invalidating its code can unchain it. xchained lists them. */
+       (| 1) so that invalidating its code can unchain it. Bucket heads and
+       next links are indexed by the target physical page and slot. */
     uint64_t *slot_xa, *slot_xpa;
-    uint32_t *xchained, nxchained;
+    uint32_t xchain_head[HV_XCHAIN_BUCKETS], *xchain_next;
     uint32_t nslots;
     HvCpu *cpu;              /* CPU 0: the one that polls devices */
     HvCpu *cpus[HV_MAX_CPUS]; /* every CPU, so device and invalidation code can ask them to leave */
@@ -266,6 +268,33 @@ typedef struct HvMachine {
     uint64_t *prof;
     uint32_t prof_head, prof_tail;
 } HvMachine;
+
+static inline uint32_t hv_xchain_bucket(uint64_t page_pa) {
+    uint64_t page = page_pa >> HV_TLB_PAGE_BITS;
+    return (uint32_t)((page * UINT64_C(0x9e3779b97f4a7c15)) >> 48);
+}
+
+/* Caller holds tr_mu. Use slot + 1 so zero denotes the end of a list. */
+static inline void hv_xchain_link(HvMachine *m, uint32_t slot, uint64_t page_pa) {
+    uint32_t bucket = hv_xchain_bucket(page_pa);
+    m->slot_xpa[slot] = page_pa | 1;
+    m->xchain_next[slot] = m->xchain_head[bucket];
+    m->xchain_head[bucket] = slot + 1;
+}
+
+/* Continue from the same cursor to remove all matching slots in one pass. */
+static inline uint32_t hv_xchain_take(HvMachine *m, uint64_t page_pa, uint32_t **cursor) {
+    while (**cursor) {
+        uint32_t slot = **cursor - 1;
+        if (m->slot_xpa[slot] == (page_pa | 1)) {
+            **cursor = m->xchain_next[slot];
+            m->slot_xpa[slot] = 0;
+            return slot;
+        }
+        *cursor = &m->xchain_next[slot];
+    }
+    return UINT32_MAX;
+}
 
 static inline uint32_t hv_block_hash(uint64_t va, uint64_t pa, uint32_t flags) {
     uint64_t h = (va >> 2) ^ (pa >> 2) * 0x9e3779b97f4a7c15ull ^ flags;

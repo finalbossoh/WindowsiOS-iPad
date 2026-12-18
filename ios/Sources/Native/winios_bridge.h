@@ -2,6 +2,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
+#import "winios_external_storage.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -44,6 +45,9 @@ typedef NS_ENUM(NSInteger, WinIOSGuestMemoryMode) {
 @property (nonatomic, assign) BOOL direct3DEnabled;
 @property (nonatomic, readonly) BOOL direct3DRuntimeInstalled;
 @property (nonatomic, readonly) BOOL guestGPUDriverReady;
+@property (nonatomic, readonly) uint64_t guestGPUSubmissions;
+@property (nonatomic, readonly) WinIOSExternalStorage *externalStorage;
+@property (nonatomic, readonly) NSInteger externalDiskStatus;
 @property (nonatomic, copy, nullable) WinIOSStateCallback onStateChanged;
 
 - (nullable NSString *)takeGuestOpenURL;

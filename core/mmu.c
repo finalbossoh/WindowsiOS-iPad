@@ -139,12 +139,48 @@ void hv_mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out) {
 
 int hv_tlb_tmajor;
 
+static void tlb_invalidate_all(HvCpu *cpu) {
+    unsigned layout = hv_tlb_tmajor ? 2 : 1;
+    if (cpu->tlb_layout != layout) {
+        /* Fresh CPUs and changes to the table layout require initialization
+           of every slot, including ones that have never been filled. */
+        memset(cpu->tlb, 0x80, sizeof cpu->tlb);
+        cpu->tlb_layout = layout;
+        return;
+    }
+    if (cpu->nuser_fills <= HV_USER_FILLS && cpu->nkernel_fills <= HV_KERNEL_FILLS) {
+        for (uint32_t i = 0; i < cpu->nuser_fills; i++)
+            memset(&cpu->tlb[cpu->user_fills[i]], 0x80, sizeof(HvTlbEntry));
+        for (uint32_t i = 0; i < cpu->nkernel_fills; i++)
+            memset(&cpu->tlb[cpu->kernel_fills[i]], 0x80, sizeof(HvTlbEntry));
+        return;
+    }
+    /* The fill lists saturate for larger working sets. The bitmaps still
+       describe all slots touched in either address space. */
+    unsigned filled = 0;
+    for (unsigned word = 0; word < HV_TLB_FILL_WORDS; word++)
+        filled += (unsigned)__builtin_popcountll(cpu->user_fill_bits[word] |
+                                                  cpu->kernel_fill_bits[word]);
+    if (filled >= HV_TLB_SIZE) {
+        memset(cpu->tlb, 0x80, sizeof cpu->tlb);
+        return;
+    }
+    for (unsigned word = 0; word < HV_TLB_FILL_WORDS; word++) {
+        uint64_t pending = cpu->user_fill_bits[word] | cpu->kernel_fill_bits[word];
+        while (pending) {
+            unsigned bit = (unsigned)__builtin_ctzll(pending);
+            pending &= pending - 1;
+            memset(&cpu->tlb[word * 64 + bit], 0x80, sizeof(HvTlbEntry));
+        }
+    }
+}
+
 void hv_tlb_flush(HvCpu *cpu) {
     if (cpu->m) cpu->m->stats.tlb_flushes++;
     if (cpu->m) cpu->m->stats.reset_why[0]++;
     hv_ijc_reset(cpu, 0); /* mappings changed: branch targets cached by VA are no longer trusted */
     hv_ijc_reset(cpu, 1);
-    memset(cpu->tlb, 0x80, sizeof cpu->tlb);
+    tlb_invalidate_all(cpu);
     cpu->nuser_fills = 0;
     cpu->nkernel_fills = 0;
     memset(cpu->user_fill_bits, 0, sizeof cpu->user_fill_bits);

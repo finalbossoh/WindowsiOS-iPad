@@ -72,11 +72,13 @@ typedef struct HvWinVirt {
     HvPl061 *gpio;
     HvFwCfg *fw_cfg;
     HvFbDisplay *fb;
+    struct HvGpuWorker *gpu_worker;
     HvPcie *pcie;
     HvVirtioNet *net;
     HvNvme *nvme0;
     HvNvme *nvme1;
     HvNvme *nvme_tools;
+    HvNvme *nvme_external;
     HvXhci *usb;
     HvHda *hda;
     HvVirtioSnd *snd;
